@@ -1,0 +1,44 @@
+# ── 印钞机2 · 量化实盘交易配置 ──
+# 策略：两批建仓 + 收复减仓 + 低点止损（研究定稿）
+
+# ============ 账户与网络 ============
+proxy: "http://127.0.0.1:10808"       # 本地代理（币安访问必需）
+testnet: false                         # false = 真实合约，true = 测试网
+
+# ============ 币池（通过日成交额筛选） ============
+min_volume_usdt: 20000000              # 24h 成交额下限（USDT）
+max_symbols: 120                       # 监控币数上限
+rescan_interval: 86400                 # 币池刷新间隔（秒，24 小时）
+
+# ============ 信号/数据 ============
+signal_interval: "5m"                  # 信号 K 线周期
+ema_period: 20                         # EMA 周期
+atr_period: 14                         # ATR 周期
+window_size: 300                       # 滑动窗口长度（根）
+warmup_limit: 500                      # 预热拉取历史 K 线数
+
+# ============ 并发 ============
+max_workers: 20                        # 并发线程数（拉取）
+judge_workers: 8                       # 信号判断线程数
+batch_size: 25                         # 每批拉取币数
+batch_interval: 1.5                    # 批间间隔（秒）
+
+# ============ 策略（可插拔） ============
+strategy: "two_batch"                  # 策略名，对应 strategy/ 下模块
+two_batch:
+  disp_min: 3.0                        # 段位移下限
+  pull_max: 6                          # 回调根数上限
+  first_batch: 0.30                    # 第一批仓位比例
+  second_batch: 0.40                   # 第二批仓位比例
+  stop1_buffer_atr: 0.5               # 止损① low1 下方缓冲(ATR)
+  init_stop_atr: 4.0                  # 初始止损 = entry ∓ 4ATR
+
+# ============ 交易规则 ============
+leverage: 10                           # 杠杆倍数（取 min(此值, 币种最大杠杆)）
+max_positions: 7                       # 最大同时持仓数
+cancel_timeout_sec: 900                # 开仓限价单未成交撤单时间（秒）
+
+# ============ 休息时段 ============
+enable_rest: true                      # 休息总开关
+rest_start: "19:57"                    # 休息开始（本机时间）
+rest_end: "23:57"                      # 休息结束（本机时间）
