@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import time
 import urllib.parse
+from decimal import Decimal
 from typing import Optional, Dict, Any, List
 
 import requests
@@ -145,11 +146,19 @@ class BinanceFutures:
         return r if isinstance(r, list) else []
 
     @staticmethod
-    def fmt(v: float, prec: int = 12) -> str:
-        """浮点转固定小数位字符串，避免科学计数法。"""
+    def fmt(v, prec: int = 12) -> str:
+        """浮点转字符串，避免科学计数法 + 避免 float 二进制误差。
+
+        关键：价格/数量在传入前已由 Broker.round_price/round_qty 对齐到
+        tickSize/stepSize，这里只需把对齐后的值准确序列化。若用
+        f"{v:.{prec}f}" 会把 float 的二进制误差（如 54270.1 ->
+        54270.099999999999）展开，导致币安报 -1111 Precision is over the
+        maximum。因此用 Decimal(str(v)) 拿到最短 round-trip 精确值。
+        """
         if v is None:
             return "0"
-        s = f"{float(v):.{prec}f}"
+        d = Decimal(str(float(v)))
+        s = format(d, 'f')  # 固定小数，不强制展开多余位
         if "." in s:
             s = s.rstrip("0").rstrip(".")
         return s
