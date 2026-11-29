@@ -52,10 +52,13 @@ def calc_atr(bars, period: int) -> List[Optional[float]]:
     return out
 
 
-def find_fast_legs(bars, _interval=None) -> list:
+def find_fast_legs(bars, _interval=None, min_disp: float = 0.0) -> list:
     """
     找快速上涨/下跌段。返回 [(方向"LONG"/"SHORT", 起始idx, 结束idx), ...]。
     与 verify_fast_leg.py 完全一致。
+
+    min_disp: 段位移下限（disp = abs(ema段末-ema段首)/ATR）。默认 0 = 不过滤，
+    保持研究原口径；策略层调用时传 disp_min 前置过滤，只产出有效段。
     """
     closes = [b["c"] for b in bars]
     ema = calc_ema(closes, EMA_PERIOD)
@@ -109,6 +112,8 @@ def find_fast_legs(bars, _interval=None) -> list:
             ratio = down_cnt / seg_len
             if (D <= -FAST_MIN_DISPLACEMENT and V >= FAST_MIN_SPEED
                     and ratio >= FAST_MIN_RATIO and rev_cnt <= FAST_MAX_REVERSE):
+                if min_disp > 0 and abs(D) < min_disp:
+                    continue
                 results.append(("SHORT", seg_start, seg_end))
 
         elif kind_a == 'low' and kind_b == 'high':  # 上涨段
@@ -133,6 +138,8 @@ def find_fast_legs(bars, _interval=None) -> list:
             ratio = up_cnt / seg_len
             if (D >= FAST_MIN_DISPLACEMENT and V >= FAST_MIN_SPEED
                     and ratio >= FAST_MIN_RATIO and rev_cnt <= FAST_MAX_REVERSE):
+                if min_disp > 0 and abs(D) < min_disp:
+                    continue
                 results.append(("LONG", seg_start, seg_end))
 
     return results

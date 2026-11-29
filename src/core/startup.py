@@ -60,7 +60,7 @@ def judge_startup(symbol: str, bars: list, disp_min: float) -> List[Signal]:
     atr = calc_atr(bars, ATR_PERIOD)
     n = len(bars)
 
-    legs = find_fast_legs(bars)
+    legs = find_fast_legs(bars, min_disp=disp_min)
     if not legs:
         return []
 
@@ -68,9 +68,7 @@ def judge_startup(symbol: str, bars: list, disp_min: float) -> List[Signal]:
     a = atr[ei] or atr[si] or 1
     e_start = ema[si] if ema[si] is not None else 0
     e_end = ema[ei] if ema[ei] is not None else 0
-    disp = abs(e_end - e_start) / a
-    if disp < disp_min:
-        return []
+    disp = abs(e_end - e_start) / a  # 已由 find_fast_legs(min_disp) 前置过滤
 
     # ① 段未结束（段结束就是最后一根）
     if ei >= n - 1:
