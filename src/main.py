@@ -152,7 +152,8 @@ def main():
             bars = data_store.get_bars(sym)
             if not bars:
                 continue
-            sigs = judge_startup(sym, bars, get_float("two_batch.disp_min", 3.0))
+            sigs = judge_startup(sym, bars, get_float("two_batch.disp_min", 3.0),
+                                  get_int("two_batch.pull_max", 6))
             for sig in sigs:
                 signal_queue.put(sig)
                 _startup_sigs += 1

@@ -135,6 +135,18 @@ class BinanceFutures:
         r = self._signed("GET", "/fapi/v1/openOrders", params)
         return r if isinstance(r, list) else []
 
+    def get_mark_price(self, symbol: str) -> float:
+        """标记价（币安判断 STOP/止盈止损触发的价格）。公共接口无需签名。"""
+        try:
+            r = self.session.get(self.base + "/fapi/v1/premiumIndex",
+                                 params={"symbol": symbol},
+                                 proxies=self.proxies, timeout=10)
+            if r.status_code == 200:
+                return float(r.json().get("markPrice", 0))
+        except Exception:
+            pass
+        return 0.0
+
     def get_user_trades(self, symbol: str, limit: int = 20,
                         start_time: int = None, end_time: int = None) -> List[dict]:
         params = {"symbol": symbol, "limit": limit}

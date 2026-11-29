@@ -48,7 +48,7 @@ def _find_turn_down(ema: list, start: int, end: int) -> Optional[int]:
     return None
 
 
-def judge_startup(symbol: str, bars: list, disp_min: float) -> List[Signal]:
+def judge_startup(symbol: str, bars: list, disp_min: float, pull_max: int = 6) -> List[Signal]:
     """
     判断 symbol 最近有效段处于哪个阶段，返回需要补进场的 Signal 列表。
     返回空列表 = 等下一个段。
@@ -81,6 +81,9 @@ def judge_startup(symbol: str, bars: list, disp_min: float) -> List[Signal]:
         if ft is None:
             # ② 回调中，拐头未出
             return []
+        if ft - ei > pull_max:
+            # 回调根数超限，不符合定稿（与 on_bar 一致），跳过
+            return []
         entry = bars[ft]["c"]
         low1 = min(bars[k]["l"] for k in range(ei, ft + 1))
         cur_low = min(bars[k]["l"] for k in range(ft, n))
@@ -104,6 +107,8 @@ def judge_startup(symbol: str, bars: list, disp_min: float) -> List[Signal]:
         H = max(bars[k]["h"] for k in range(si, ei + 1))
         L = min(bars[k]["l"] for k in range(si, ei + 1))
         if ft is None:
+            return []
+        if ft - ei > pull_max:
             return []
         entry = bars[ft]["c"]
         high1 = max(bars[k]["h"] for k in range(ei, ft + 1))

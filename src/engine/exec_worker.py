@@ -65,6 +65,23 @@ class ExecWorker(threading.Thread):
         second_qty = self.risk.compute_qty(symbol, entry, self.risk.second_batch)
         qty_total = first_qty + second_qty
 
+        atr = getattr(sig, "atr", 0.0) or 0.0
+        # 初始止损价 = entry ∓ 4ATR（提前算好，用于开仓前失效判断）
+        if direction == "LONG":
+            stop_price = self.broker.round_price(symbol, entry - self.init_stop_atr * atr, "DOWN")
+        else:
+            stop_price = self.broker.round_price(symbol, entry + self.init_stop_atr * atr, "UP")
+
+        # 方案B：开仓前判断止损价是否已被当前标记价穿过，穿过则信号失效，放弃开仓，避免裸仓。
+        mark = self.broker.client.get_mark_price(symbol)
+        if mark > 0:
+            if direction == "LONG" and mark <= stop_price:
+                self.logger.info("  放弃开仓 %s %s：现价 %.6g 已跌破止损位 %.6g" % (symbol, direction, mark, stop_price))
+                return False
+            if direction == "SHORT" and mark >= stop_price:
+                self.logger.info("  放弃开仓 %s %s：现价 %.6g 已涨破止损位 %.6g" % (symbol, direction, mark, stop_price))
+                return False
+
         lev = self.risk.effective_leverage(symbol)
         self.broker.set_leverage(symbol, lev)
 
@@ -74,7 +91,6 @@ class ExecWorker(threading.Thread):
             self.logger.info("  开仓下单失败 %s %s" % (symbol, direction))
             return False
 
-        atr = getattr(sig, "atr", 0.0) or 0.0
         trade = Trade(
             symbol=symbol, direction=direction,
             trade_id=str(uuid.uuid4())[:8],
@@ -85,11 +101,7 @@ class ExecWorker(threading.Thread):
             second_batch_qty=second_qty,
             entry_order_id=r["orderId"], state="PENDING",
         )
-        # 初始止损价 = entry ∓ 4ATR
-        if direction == "LONG":
-            trade.current_stop = self.broker.round_price(symbol, entry - self.init_stop_atr * atr, "DOWN")
-        else:
-            trade.current_stop = self.broker.round_price(symbol, entry + self.init_stop_atr * atr, "UP")
+        trade.current_stop = stop_price
         self.state.add(trade)
         # 记录该根 bar_time 已开仓（跨平仓去重）
         self.state.mark_bar_opened(symbol, direction, getattr(sig, "bar_time", None))
