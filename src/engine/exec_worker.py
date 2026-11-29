@@ -46,6 +46,7 @@ class ExecWorker(threading.Thread):
         self.init_stop_atr = init_stop_atr
         self.stop_event = stop_event or threading.Event()
         self.logger = setup_app_logger("exec")
+        self._last_snapshot = None  # 状态快照，用于「变化才打印」
 
     # ── 开仓（第一批 30%）──
     def _open(self, sig) -> bool:
@@ -399,4 +400,48 @@ class ExecWorker(threading.Thread):
                 self._manage_positions()
             except Exception as e:
                 self.logger.error("  持仓管理异常: %s" % e)
+
+            # 4. 状态有变化才打印（避免 15 秒固定刷屏；只在持仓变化/新动作时输出）
+            self._print_status_if_changed()
+
             time.sleep(15)  # 对齐旧程序 monitor_loop
+
+    def _print_status_if_changed(self):
+        """状态快照对比：只有持仓结构/数量/止损价发生变化时才打印，平时静默。"""
+        try:
+            n = self.state.count()
+            snapshot = sorted(
+                ((sym, d, round((t.filled_qty or 0) + (t.second_filled_qty or 0), 10),
+                  None if t.current_stop is None else round(t.current_stop, 10),
+                  t.state)
+                 for (sym, d), t in self.state.trades.items())
+            )
+            sig_q = self.signal_queue.qsize() if self.signal_queue else 0
+            act_q = self.action_queue.qsize() if self.action_queue else 0
+            # 首次打印一次
+            if self._last_snapshot is None:
+                self._last_snapshot = (n, snapshot, sig_q, act_q)
+                self._emit_status(n, snapshot, sig_q, act_q)
+                return
+            if (n, snapshot, sig_q, act_q) != self._last_snapshot:
+                self._last_snapshot = (n, snapshot, sig_q, act_q)
+                self._emit_status(n, snapshot, sig_q, act_q)
+        except Exception:
+            pass
+
+    def _emit_status(self, n, snapshot, sig_q, act_q):
+        line = f"  [状态] 持仓 {n}/{self.max_positions}"
+        if sig_q or act_q:
+            line += f" | 待处理 信号{sig_q} 动作{act_q}"
+        if n == 0:
+            line += " | 等待开仓信号"
+        else:
+            parts = []
+            for sym, d, fill, stop, _st in snapshot:
+                if _st == "CLOSED":
+                    continue
+                stop_s = f" 止损@{stop:.6g}" if stop is not None else " (未挂止损)"
+                parts.append(f"{sym} {d} {fill:.6g}{stop_s}")
+            if parts:
+                line += " | " + " · ".join(parts)
+        print(line, flush=True)

@@ -106,6 +106,7 @@ class DataWorker(threading.Thread):
                         pass
                 time.sleep(self.batch_interval)
             # 一轮拉完，等下一个 bar 周期
+            print(f'  [数据] 本轮拉取 {len(symbols)} 币完成，等待下一根 {self.interval} K线', flush=True)
             time.sleep(self._cycle_seconds())
 
     def _cycle_seconds(self) -> float:

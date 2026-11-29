@@ -45,6 +45,8 @@ class SignalWorker(threading.Thread):
             # 1. 找新开仓信号
             sig = self.strategy.on_bar(symbol, bars, ema, atr)
             if sig is not None:
+                print(f'  [信号] {symbol} {sig.direction} 拐头@{sig.entry_price:.6g} '
+                      f'低点{sig.low1:.6g} disp={sig.seg_disp:.2f} pull={sig.pull}', flush=True)
                 self.signal_queue.put(sig)
 
             # 2. 持仓管理（收盘驱动）：对该 symbol 的所有活跃持仓跑 on_bar_position
