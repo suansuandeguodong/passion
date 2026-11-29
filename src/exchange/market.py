@@ -15,9 +15,25 @@ from typing import List, Dict
 import requests
 
 FAPI_BASE = "https://fapi.binance.com"
+TESTNET_BASE = "https://testnet.binancefuture.com"
 
 _proxy = None
 _session = None
+_base = FAPI_BASE
+
+
+def set_base(base: str):
+    """切换行情/币池数据源（主网 fapi.binance.com / 测试网 testnet.binancefuture.com）。
+    必须与 client.py 的 testnet 参数一致，否则会出现「币池/K线来自主网、下单在测试网」的错位。"""
+    global _base
+    if base:
+        _base = base
+        _reset_session()
+
+
+def set_testnet(enabled: bool):
+    """按 testnet 开关切换数据源。"""
+    set_base(TESTNET_BASE if enabled else FAPI_BASE)
 
 
 def set_proxy(proxy: str):
@@ -74,7 +90,7 @@ def _fetch_json(url: str, params: dict = None, timeout: int = 15, max_retries: i
 
 def get_all_usdt_perpetuals() -> List[str]:
     """所有 USDT 本位永续（TRADING）。"""
-    data = _fetch_json(f"{FAPI_BASE}/fapi/v1/exchangeInfo")
+    data = _fetch_json(f"{_base}/fapi/v1/exchangeInfo")
     symbols = []
     if isinstance(data, list):
         return symbols
@@ -88,7 +104,7 @@ def get_all_usdt_perpetuals() -> List[str]:
 
 def get_24hr_tickers() -> Dict[str, float]:
     """24h 成交额 {symbol: quoteVolume}。"""
-    data = _fetch_json(f"{FAPI_BASE}/fapi/v1/ticker/24hr")
+    data = _fetch_json(f"{_base}/fapi/v1/ticker/24hr")
     volumes = {}
     if not isinstance(data, list):
         return volumes
@@ -102,7 +118,7 @@ def get_24hr_tickers() -> Dict[str, float]:
 def get_klines(symbol: str, interval: str, limit: int = 500,
                start_time: int = None, end_time: int = None) -> list:
     """K线 → [{t,o,h,l,c,v}]（旧→新）。"""
-    url = f"{FAPI_BASE}/fapi/v1/klines"
+    url = f"{_base}/fapi/v1/klines"
     params = {"symbol": symbol, "interval": interval, "limit": limit}
     if start_time is not None:
         params["startTime"] = start_time

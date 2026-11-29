@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 from src.config import (get, get_str, get_float, get_int, get_bool,
-                    api_key, api_secret)
+                    api_key, api_secret, webhook_url)
 from src.exchange.client import BinanceFutures
 from src.exchange.broker import Broker
 from src.exchange import market
@@ -44,9 +44,10 @@ def _handle_sig(signum, frame):
 def main():
     logger = setup_app_logger("main")
 
-    # 网络代理
+    # 网络代理 + 数据源环境（必须与 client 的 testnet 一致）
     proxy = get_str("proxy", "")
     market.set_proxy(proxy)
+    market.set_testnet(get_bool("testnet", False))
 
     # 账户
     key, secret = api_key(), api_secret()

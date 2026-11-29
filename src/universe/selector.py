@@ -22,10 +22,15 @@ class UniverseSelector:
 
     def _rescan(self) -> List[str]:
         volumes = market.get_24hr_tickers()
+        # 真实可交易合约（TRADING 的 USDT 永续）白名单，用于过滤 ticker 里的
+        # 幽灵合约（如主网有但测试网没有的股票代币 SOXL/NVDA/QQQ 等）
+        tradable = set(market.get_all_usdt_perpetuals())
         # 按成交额降序
         ranked = sorted(volumes.items(), key=lambda x: x[1], reverse=True)
         selected = []
         for symbol, vol in ranked:
+            if symbol not in tradable:
+                continue  # 不存在的合约，跳过
             if vol >= self.min_volume:
                 selected.append(symbol)
             if len(selected) >= self.max_symbols:
