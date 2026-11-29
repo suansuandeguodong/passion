@@ -216,21 +216,27 @@ class ExecWorker(threading.Thread):
                 self.notifier.notify_close(symbol, direction, trade.close_reason, pnl)
             return
 
-        # 3. 查两批止盈单成交状态
-        tp1_exec = 0.0
-        tp2_exec = 0.0
+        # 3. 查两批止盈单成交，反推各批剩余
+        #   止盈单还能查到 -> 剩余 = tp_qty - executedQty
+        #   止盈单已消失(gone) -> 该批视为已全平
+        first_remain = 0.0
+        second_remain = 0.0
         if trade.tp_order_id is not None:
             r = self.broker.query_order(symbol, trade.tp_order_id)
-            if r:
-                tp1_exec = float(r.get("executedQty", 0) or 0)
+            if r and "__order_gone__" not in r:
+                exec_qty = float(r.get("executedQty", 0) or 0)
+                first_remain = max(0.0, trade.tp_qty - exec_qty)
         if trade.tp2_order_id is not None:
             r = self.broker.query_order(symbol, trade.tp2_order_id)
-            if r:
-                tp2_exec = float(r.get("executedQty", 0) or 0)
+            if r and "__order_gone__" not in r:
+                exec_qty = float(r.get("executedQty", 0) or 0)
+                second_remain = max(0.0, trade.tp2_qty - exec_qty)
 
-        # 4. 计算各批剩余
-        first_remain = max(0.0, trade.filled_qty - tp1_exec)
-        second_remain = max(0.0, trade.second_filled_qty - tp2_exec)
+        # 4. 止盈单尚未挂时（首次），剩余 = 开仓成交
+        if trade.tp_order_id is None:
+            first_remain = trade.filled_qty
+        if trade.tp2_order_id is None:
+            second_remain = trade.second_filled_qty
         remain_sum = first_remain + second_remain
 
         # 5. 兜底：以 positionAmt 为真理（短缺优先从第二批减）
@@ -252,6 +258,9 @@ class ExecWorker(threading.Thread):
                         first_remain = max(0.0, first_remain - shortage)
                 # amt > remain_sum（额外持仓，理论上不该发生）：保留计算值，告警已打，下轮再对账
 
+        # 回写持久字段
+        trade.first_remain = first_remain
+        trade.second_remain = second_remain
         current_total = first_remain + second_remain
 
         # 6. 重建合并止损单：数量 = current_total
@@ -314,7 +323,11 @@ class ExecWorker(threading.Thread):
             TradeLog.log("SET_STOP", symbol, trade.trade_id, direction,
                          stop=trade.current_stop, reason="low2")
         elif act.type == "CLOSE":
-            total = trade.filled_qty + trade.second_filled_qty
+            # 用 positionAmt（唯一真理）作为平仓数量，避免 filled_qty 过时
+            pos = self.broker.client.get_position(symbol)
+            total = abs(float(pos.get("positionAmt", 0))) if pos else 0.0
+            if total <= 0:
+                total = trade.first_remain + trade.second_remain
             r = self.broker.place_market_order(symbol, exit_side, total, pos_side)
             if r:
                 trade.state = "CLOSED"

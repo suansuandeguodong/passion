@@ -52,6 +52,10 @@ class Trade:
     tp_qty: float = 0.0               # 第一批止盈单当前数量
     tp2_qty: float = 0.0              # 第二批止盈单当前数量
 
+    # 各批剩余持仓（持久状态，对账增量更新；止盈单消失=该批已平）
+    first_remain: float = 0.0         # 第一批当前剩余
+    second_remain: float = 0.0        # 第二批当前剩余
+
     # low2 跟踪（跌破 low1 后、第二次 EMA 拐头结算的运行最低点）
     low2: Optional[float] = None           # 已结算的 low2 止损位
     low2_running: Optional[float] = None   # 等拐头期间跟踪的运行最低点
