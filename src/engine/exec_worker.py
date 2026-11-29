@@ -16,6 +16,7 @@ import queue
 import threading
 import time
 import uuid
+from decimal import Decimal
 from typing import Optional
 
 from src.core.state import State, Trade
@@ -270,10 +271,10 @@ class ExecWorker(threading.Thread):
                         first_remain = max(0.0, first_remain - shortage)
                 # amt > remain_sum（额外持仓，理论上不该发生）：保留计算值，告警已打，下轮再对账
 
-        # 回写持久字段
-        trade.first_remain = first_remain
-        trade.second_remain = second_remain
-        current_total = first_remain + second_remain
+        # 回写持久字段，并用 Decimal 精确相加，避免浮点 2.40+3.21=5.60999.. 导致 -1111
+        trade.first_remain = self.broker.round_qty(symbol, first_remain)
+        trade.second_remain = self.broker.round_qty(symbol, second_remain)
+        current_total = float(Decimal(str(trade.first_remain)) + Decimal(str(trade.second_remain)))
 
         # 6. 重建合并止损单：数量 = current_total
         stop_price = self._get_current_stop(trade)
