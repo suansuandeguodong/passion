@@ -330,8 +330,16 @@ class ExecWorker(threading.Thread):
                 total = trade.first_remain + trade.second_remain
             r = self.broker.place_market_order(symbol, exit_side, total, pos_side)
             if r:
+                # 平仓后必须撤掉该 trade 的止损单 + 止盈单，否则成孤儿单
+                if trade.stop_order_id is not None:
+                    self.broker.cancel_algo_order(symbol, trade.stop_order_id)
+                if trade.tp_order_id is not None:
+                    self.broker.cancel_order(symbol, trade.tp_order_id)
+                if trade.tp2_order_id is not None:
+                    self.broker.cancel_order(symbol, trade.tp2_order_id)
                 trade.state = "CLOSED"
                 trade.close_time = time.time()
+                trade.close_reason = "tp"
                 self.state.remove(symbol, direction)
                 TradeLog.log("CLOSE", symbol, trade.trade_id, direction, reason="tp")
 
