@@ -193,9 +193,9 @@ class ExecWorker(threading.Thread):
         pos_side = self.risk.position_side(direction)
         exit_side = self.risk.side_for_exit(direction)
 
-        # 1. 查实际持仓
+        # 1. 查实际持仓（做空 positionAmt 为负，取绝对值统一到数量口径）
         pos = self.broker.client.get_position(symbol)
-        amt = float(pos.get("positionAmt", 0)) if pos else 0.0
+        amt = abs(float(pos.get("positionAmt", 0))) if pos else 0.0
 
         # 2. 若持仓归零 → 全部清理
         if amt == 0:
