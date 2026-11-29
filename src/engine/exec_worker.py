@@ -127,7 +127,13 @@ class ExecWorker(threading.Thread):
         # 第一批开仓单
         if trade.entry_order_id is not None and trade.filled_qty < trade.first_batch_qty:
             r = self.broker.query_order(trade.symbol, trade.entry_order_id)
-            if r:
+            gone = bool(r and "__order_gone__" in r)
+            if gone:
+                # 开仓单已消失（完全成交后被币安删除）→ 视为该批全成交
+                trade.filled_qty = trade.first_batch_qty
+                TradeLog.log("FILL", trade.symbol, trade.trade_id, trade.direction,
+                             batch="first", fill_qty=trade.first_batch_qty, total_qty=trade.first_batch_qty)
+            elif r:
                 status = r.get("status", "")
                 executed = float(r.get("executedQty", 0) or 0)
                 if executed > 0 and trade.filled_qty == 0:
@@ -142,7 +148,13 @@ class ExecWorker(threading.Thread):
         # 第二批开仓单
         if trade.entry2_order_id is not None and trade.second_filled_qty < trade.second_batch_qty:
             r = self.broker.query_order(trade.symbol, trade.entry2_order_id)
-            if r:
+            gone = bool(r and "__order_gone__" in r)
+            if gone:
+                # 开仓单已消失 → 视为该批全成交
+                trade.second_filled_qty = trade.second_batch_qty
+                TradeLog.log("FILL", trade.symbol, trade.trade_id, trade.direction,
+                             batch="second", fill_qty=trade.second_batch_qty, total_qty=trade.second_batch_qty)
+            elif r:
                 status = r.get("status", "")
                 executed = float(r.get("executedQty", 0) or 0)
                 if executed > 0 and trade.second_filled_qty == 0:
