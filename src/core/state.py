@@ -48,6 +48,10 @@ class Trade:
     # 当前止损价（合并单值，演化：entry∓4ATR → low2 → low1∓0.5ATR）
     current_stop: Optional[float] = None
 
+    # 已挂止损单的实际参数（用于对账去重：价/数量没变就不撤旧挂新）
+    stop_placed_price: Optional[float] = None   # 已挂止损单的 trigger 价
+    stop_placed_qty: float = 0.0               # 已挂止损单的数量
+
     # 当前止盈单保护数量（用于对账，实时从交易所查 executedQty 反推更准）
     tp_qty: float = 0.0               # 第一批止盈单当前数量
     tp2_qty: float = 0.0              # 第二批止盈单当前数量

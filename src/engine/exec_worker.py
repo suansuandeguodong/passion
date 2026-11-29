@@ -279,14 +279,21 @@ class ExecWorker(threading.Thread):
         stop_price = self._get_current_stop(trade)
         stop_price = self.broker.round_price(symbol, stop_price,
                                              "DOWN" if direction == "LONG" else "UP")
-        if trade.stop_order_id is not None:
-            # 撤旧挂新（数量可能变了）
+        # 去重：若已挂止损单的 价/数量 都未变，则不撤旧挂新，避免每 15 秒重复挂单
+        same = (trade.stop_order_id is not None
+                and abs((trade.stop_placed_price or 0) - stop_price) < 1e-9
+                and abs(trade.stop_placed_qty - current_total) < 1e-9)
+        if not same and trade.stop_order_id is not None:
+            # 撤旧挂新（数量或价变了）
             self.broker.cancel_algo_order(symbol, trade.stop_order_id)
-        if current_total > 0:
+            trade.stop_order_id = None
+        if current_total > 0 and not same:
             r = self.broker.place_stop_market(symbol, exit_side, current_total, stop_price, pos_side)
             if r and "orderId" in r:
                 trade.stop_order_id = r["orderId"]
                 trade.current_stop = stop_price
+                trade.stop_placed_price = stop_price
+                trade.stop_placed_qty = current_total
                 TradeLog.log("SET_STOP", symbol, trade.trade_id, direction,
                              stop=stop_price, qty=current_total)
 
