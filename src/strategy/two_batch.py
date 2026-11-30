@@ -87,39 +87,10 @@ class TwoBatchStrategy(Strategy):
 
     # ── 信号识别（开仓）──
     def on_bar(self, symbol: str, bars: list, ema: list, atr: list) -> Optional[Signal]:
-        n = len(bars)
-        if n < EMA_PERIOD + 2:
-            return None
-        legs = find_fast_legs(bars, min_disp=self.disp_min)
-        for direction, si, ei in reversed(legs):
-            a = atr[ei] or atr[si] or 1
-            e_start = ema[si] if ema[si] is not None else 0
-            e_end = ema[ei] if ema[ei] is not None else 0
-            disp = abs(e_end - e_start) / a  # 已由 find_fast_legs(min_disp) 前置过滤
-
-            if direction == "LONG":
-                ft = self._find_turn_up(ema, ei + 1, n)
-                if ft is None or ft - ei > self.pull_max:
-                    continue
-                entry = bars[ft]["c"]
-                low1 = min(bars[k]["l"] for k in range(ei, ft + 1))
-                H = max(bars[k]["h"] for k in range(si, ei + 1))
-                L = min(bars[k]["l"] for k in range(si, ei + 1))
-                return Signal(symbol=symbol, direction="LONG", entry_price=entry,
-                              low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
-                              pull=ft - ei, bar_time=bars[ft]["t"], atr=a)
-            else:  # SHORT
-                ft = self._find_turn_down(ema, ei + 1, n)
-                if ft is None or ft - ei > self.pull_max:
-                    continue
-                entry = bars[ft]["c"]
-                high1 = max(bars[k]["h"] for k in range(ei, ft + 1))
-                H = max(bars[k]["h"] for k in range(si, ei + 1))
-                L = min(bars[k]["l"] for k in range(si, ei + 1))
-                return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
-                              low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
-                              pull=ft - ei, bar_time=bars[ft]["t"], atr=a)
-        return None
+        # 复用统一状态机（与冷启动 judge_startup 同源），保证冷启动与运行中信号一致。
+        # ema/atr 参数不再使用（evaluate_entry 内部自行计算），保留签名兼容。
+        from src.core.startup import evaluate_entry
+        return evaluate_entry(symbol, bars, self.disp_min, self.pull_max)
 
     # ── 成交回调 ──
     def on_fill(self, trade, fill_qty: float, avg_price: float):
