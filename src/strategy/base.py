@@ -27,6 +27,8 @@ class Signal:
     bar_time: int             # 信号 K 线 openTime(ms)
     atr: float = 0.0          # 入场时 ATR（用于 low1-0.5ATR 止损）
     force_seventy: bool = False  # 冷启动时已破 low1，直接进 70%（30%+40%）
+    recovered: bool = False   # 冷启动时已破 low1 且之后已收复 entry → 按已减仓处理，
+                              # 只开 30% 底仓，初始止损 = low1∓0.5ATR（非 entry∓4ATR）
 
 
 @dataclass

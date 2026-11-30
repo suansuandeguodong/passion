@@ -198,7 +198,8 @@ def test_second_break_invalidates_long():
     low[7] = 0.00390   # < low1 → 破位，low2 = 0.00390
     low[8] = 0.00393
     low[9] = 0.00380   # t_break(8) 之后又破 low2 → 二次破位
-    bars = [{"t":1700000000000+k*300000,"o":0.005,"h":0.010,"l":low[k],"c":0.005,"v":1.0}
+    # h 一律 < entry(0.005)，表达「破 low1 后从未收复 entry」，测纯二次破位失效
+    bars = [{"t":1700000000000+k*300000,"o":0.005,"h":0.0048,"l":low[k],"c":0.005,"v":1.0}
             for k in range(n)]
 
     H = 1.0; L_seg = -1.0; a = 1.0
@@ -221,7 +222,8 @@ def test_force_seventy_long_when_broke_low1_not_low2():
     low[6] = 0.0040
     low[7] = 0.00394   # < low1 → 破位，low2 = 0.00394
     low[8] = 0.00395   # 但 cur_low 最低 = 0.00394 = low2，不破 low2
-    bars = [{"t":1700000000000+k*300000,"o":0.005,"h":0.010,"l":low[k],"c":0.005,"v":1.0}
+    # h 一律 < entry(0.005)，表达「破 low1 后从未收复 entry」，测纯 force_seventy
+    bars = [{"t":1700000000000+k*300000,"o":0.005,"h":0.0048,"l":low[k],"c":0.005,"v":1.0}
             for k in range(n)]
     H = 1.0; L_seg = -1.0; a = 1.0
     result = _evaluate_long("X", bars, ema, 0, 0, H, L_seg, a, 6, n)
@@ -288,3 +290,58 @@ def test_signal_invariants_across_symbols():
             break
     # 至少验证了一定数量的信号（说明扫描有效，不是空转）
     assert invariants_checked > 0
+
+
+# ─────────────────────────────────────────────────────────
+# 冷启动「破 low1/high1 后已收复 entry」→ recovered=True（按已减仓处理）
+# 实盘缺口：冷启动只判断破 low1/low2，忽略「中间是否已收复 entry」，
+# 导致已收复减仓的信号被错误 force_seventy 开 70%。
+# ─────────────────────────────────────────────────────────
+def test_recovered_after_break_long():
+    """做多：破 low1 后，后续某根 K 线 high >= entry（收复）→ recovered=True，force_seventy=False。"""
+    from src.core.startup import _evaluate_long
+
+    # 拐头 ft=5，entry = bars[5].c = 0.005
+    ema = [None] * 20
+    ema[0]=10.0; ema[1]=9.0; ema[2]=8.0; ema[3]=7.0; ema[4]=6.0; ema[5]=7.0  # ft=5
+    ema[6]=7.4; ema[7]=7.3; ema[8]=7.5   # 拐头@8
+    n = 11
+    low = [0.010]*n
+    low[2] = 0.00396          # low1
+    low[7] = 0.00390          # 破 low1（< 0.00396）
+    low[8] = 0.00393
+    # bar[9]（破 low1 之后）冲高收复 entry：high >= 0.005
+    high = [0.0048]*n
+    high[9] = 0.0060          # 收复 entry（> 0.005）
+    bars = [{"t":1700000000000+k*300000,"o":0.005,"h":high[k],"l":low[k],"c":0.005,"v":1.0}
+            for k in range(n)]
+    H = 1.0; L_seg = -1.0; a = 1.0
+    result = _evaluate_long("X", bars, ema, 0, 0, H, L_seg, a, 6, n)
+    assert result is not None
+    assert result.recovered is True, "破 low1 后收复 entry 应 recovered=True"
+    assert result.force_seventy is False, "已收复应开 30% 底仓（非 force_seventy 70%）"
+
+
+def test_recovered_after_break_short():
+    """做空镜像：涨破 high1 后，后续某根 K 线 low <= entry（收复）→ recovered=True。"""
+    from src.core.startup import _evaluate_short
+
+    ema = [None] * 20
+    ema[0]=6.0; ema[1]=7.0; ema[2]=8.0; ema[3]=9.0; ema[4]=10.0; ema[5]=9.0  # ft=5 做空拐头
+    ema[6]=8.6; ema[7]=8.7; ema[8]=8.5   # 拐头@8
+    n = 11
+    high = [0.0030]*n
+    high[2] = 0.0040          # high1
+    high[7] = 0.0041          # 涨破 high1（> 0.0040）
+    high[8] = 0.00405
+    # bar[9]（涨破 high1 之后）回落收复 entry：low <= entry
+    entry = 0.0040
+    low = [0.0050]*n
+    low[9] = 0.0039          # 收复 entry（<= 0.0040）
+    bars = [{"t":1700000000000+k*300000,"o":0.0040,"h":high[k],"l":low[k],"c":0.0040,"v":1.0}
+            for k in range(n)]
+    H = 1.0; L_seg = -1.0; a = 1.0
+    result = _evaluate_short("X", bars, ema, 0, 0, H, L_seg, a, 6, n)
+    assert result is not None
+    assert result.recovered is True, "涨破 high1 后收复 entry 应 recovered=True"
+    assert result.force_seventy is False

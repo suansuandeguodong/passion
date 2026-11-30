@@ -336,6 +336,13 @@ def test_new_order_pending_not_cleaned_as_ghost():
 # 部分成交不误清理：filled_qty>0 的 trade 即便无持仓也不清理
 # ─────────────────────────────────────────────────────────
 def test_partial_fill_not_cleaned_as_ghost():
+    """已成交（filled_qty>0）但交易所持仓归零（notional==0）= 已平仓，应清理出 state。
+
+    这是 TRX 实盘的 bug：成交后止损/止盈触发市价平仓 → notional=0，但旧逻辑两个分支
+    （notional!=0 对账 / zero_fill ghost）都不匹配 → trade 残留占满 max_positions，
+    导致后续新信号被 count()>=max_positions 拦截无法开仓。
+    修复后：filled_qty>0 且 notional==0 → 走 _reconcile，amt==0 触发清理 + remove。
+    """
     ex = MockExchange()
     ex.auto_fill_limit = True
     w, ex, state, broker, sig_q, act_q = make_worker(ex)
@@ -343,14 +350,13 @@ def test_partial_fill_not_cleaned_as_ghost():
     sig = make_sig()
     w._open(sig)
     t = state.get("BTCUSDT", "LONG")
-    # 手动填充部分成交（filled_qty > 0）
     w._poll_fills(t)
-    # 即使持仓 notional 暂时为 0（mock 未 fill），filled_qty>0 也不该被当 ghost 清理
+    # 模拟已平仓：交易所持仓归零（positionAmt/notional=0），但本地 filled_qty>0
     ex.positions.clear()
     w._manage_positions()
-    # 部分成交（filled_qty>0）不应被清理为 ghost —— 注意 _poll_fills 已把 filled_qty 填满（FILLED 锚定）,
-    # 这里 auto_fill 会 fill，所以 expected 属于「成交」路径，验证不被误清理即可
-    assert state.count() >= 1, "有成交记录的 trade 不应被当 ghost 清理"
+    # 关键断言：已平仓的 trade 应被清理出 state（不再残留占名额）
+    assert state.count() == 0, \
+        "已成交但持仓归零的 trade 应被清理（否则残留占满 max_positions，新信号开不了仓）"
 
 
 # ─────────────────────────────────────────────────────────
@@ -428,3 +434,221 @@ def test_add_action_actually_places_second_batch():
 
     # 第二批单在交易所 orders 里能找到
     assert t.entry2_order_id in ex.orders, "第二批单未出现在交易所订单簿"
+
+
+# ─────────────────────────────────────────────────────────
+# 持续监控：满仓时信号不当标记（不 mark_bar_opened），空仓后可重新识别并开仓
+# 这是「10 信号 3 仓位，剩 7 个持续监控等空位」的核心正确性
+# ─────────────────────────────────────────────────────────
+def test_full_position_signal_not_marked_can_reopen_when_slot_free():
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex, max_positions=1)
+
+    # 开满 1 个仓位
+    assert w._open(make_sig(symbol="BTCUSDT", bar_time=1000)) is True
+    assert state.count() == 1, "应开满 max_positions=1"
+
+    # 第二个币的信号（满仓时）不应被 mark_bar_opened
+    sig2 = make_sig(symbol="ETHUSDT", bar_time=2000)
+    # 满仓时 exec 不会 _open sig2（count() >= max_positions），因此不会 mark
+    # 这里直接验证：sig2 对应的 bar_time 未被标记
+    assert state.is_bar_opened("ETHUSDT", "LONG", 2000) is False, \
+        "满仓时信号不应被 mark_bar_opened（否则空仓后无法重新识别开仓）"
+
+    # 空出仓位：平掉 BTC
+    t = state.get("BTCUSDT", "LONG")
+    w._execute_action(t, Action(type="CLOSE", qty_ratio=1.0))
+    assert state.count() == 0, "仓位应已空出"
+
+    # 空仓后，同一信号（bar_time=2000）应能重新识别并开仓
+    assert state.is_bar_opened("ETHUSDT", "LONG", 2000) is False, \
+        "空仓后信号仍应可开仓（未被误标记）"
+    assert w._open(sig2) is True, "空仓后应能开进原来等待中的信号"
+    assert state.has("ETHUSDT", "LONG"), "空仓后信号应成功开仓"
+
+
+# ─────────────────────────────────────────────────────────
+# 打印去重：满仓期间同一拐头只打印一次，但入队照常（持续监控）
+# ─────────────────────────────────────────────────────────
+def test_signal_print_dedup_but_enqueue_keeps():
+    from src.engine.signal_worker import SignalWorker
+    import src.strategy.indicators as ind
+
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    class StubStrategy:
+        def __init__(self, sig):
+            self.sig = sig
+        def on_bar(self, symbol, bars, ema, atr):
+            return self.sig
+        def on_bar_position(self, trade, bars, ema, atr):
+            return []
+
+    fixed_sig = make_sig(bar_time=3000)
+    stub = StubStrategy(fixed_sig)
+
+    kq = queue.Queue()
+    sw = SignalWorker(kq, sig_q, act_q, stub, state=state,
+                      judge_workers=1, stop_event=threading.Event())
+
+    bars = [{"t": i, "o": 100.0, "h": 100.0, "l": 99.0, "c": 99.5, "v": 1.0}
+            for i in range(30)]
+
+    # 连续 3 根 K 线重复识别同一拐头信号
+    for _ in range(3):
+        while not sig_q.empty():
+            sig_q.get()
+        sw._judge_one("BTCUSDT", bars)
+
+    # 关键断言：入队照常（信号仍保留在队列，空仓后能开），不因打印去重而丢
+    # 这里 3 次都 put 了（每次先清空再 judge），最后一次后队列里应恰好 1 个信号
+    assert sig_q.qsize() == 1, "入队应照常，最后一次 judge 后队列仍有该信号"
+
+    # 打印去重：_seen_signals 记录了该拐头，只打印一次
+    assert ("BTCUSDT", "LONG", 3000) in sw._seen_signals, "拐头应被记入去重集合"
+
+
+# ─────────────────────────────────────────────────────────
+# 已平仓仓位残留占名额：成交后止损/止盈平仓，notional=0 但 filled_qty>0，
+# 旧逻辑不清理 → count() 恒等于 max_positions → 新信号永不进。
+# （TRX 实盘：平仓后残留占满第 3 个名额，BTW/ICNT/SEI 信号全被拦）
+# ─────────────────────────────────────────────────────────
+def test_flat_position_cleaned_so_new_signal_can_open():
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex, max_positions=1)
+
+    # 开满 1 个仓位
+    assert w._open(make_sig(symbol="AAAUSDT", bar_time=1000)) is True
+    t = state.get("AAAUSDT", "LONG")
+    w._poll_fills(t)
+    assert t.filled_qty > 0, "第一批应已成交"
+
+    # 模拟已平仓：交易所持仓归零
+    ex.positions.clear()
+    w._manage_positions()
+
+    # 关键断言 1：已平仓的 trade 被清理出 state，count() 归零
+    assert state.count() == 0, "已平仓 trade 应被清理，释放名额"
+
+    # 关键断言 2：名额释放后，新信号能开仓
+    assert w._open(make_sig(symbol="BBBUSDT", bar_time=2000)) is True, \
+        "平仓后名额应释放，新信号能开进（TRX 残留占名额的根因）"
+    assert state.has("BBBUSDT", "LONG")
+
+
+# ─────────────────────────────────────────────────────────
+# 冷启动「已收复」信号开仓：初始止损 = low1∓0.5ATR（非 entry∓4ATR）
+# ─────────────────────────────────────────────────────────
+def test_recovered_signal_uses_low1_half_atr_stop():
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    # 做多，recovered=True，entry=100, low1=99, atr=1.0
+    sig = make_sig(entry=100.0, low1=99.0, atr=1.0)
+    sig.recovered = True
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+
+    # 初始止损应 = low1 - 0.5ATR = 99 - 0.5 = 98.5，而非 entry - 4ATR = 96
+    assert abs(t.current_stop - 98.5) < 1e-6, \
+        f"已收复信号初始止损应=low1-0.5ATR=98.5，实际 {t.current_stop}（错用 entry-4ATR）"
+
+
+# ─────────────────────────────────────────────────────────
+# 第二批不 900 秒超时撤单（回归：第二批挂单应等价格回落，不能被时间超时撤掉）
+# testnet 实锤：900 秒撤单后 second_added/entry2_order_id 不复位 → 第二批永久丢失
+# ─────────────────────────────────────────────────────────
+def test_second_batch_not_timeout_canceled():
+    ex = MockExchange()
+    ex.auto_fill_limit = True  # 第一批立即成交，第二批挂单保持 NEW
+    w, ex, state, broker, sig_q, act_q = make_worker(ex, cancel_timeout_sec=0)  # 极端：立即超时
+
+    sig = make_sig()
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+
+    # 手动挂第二批（模拟破 low1 加仓）
+    w._open_second(t)
+    assert t.entry2_order_id is not None, "第二批应挂出"
+
+    # 即使 cancel_timeout_sec=0（远超任何超时），第二批挂单也不应被撤
+    w._poll_fills(t)
+
+    # 关键断言：第二批挂单仍在（不被超时撤单）
+    assert t.entry2_order_id is not None, "第二批挂单不应被超时撤单（应等价格回落）"
+    assert t.entry2_order_id in ex.orders, "第二批订单应仍在交易所订单簿"
+
+
+# ─────────────────────────────────────────────────────────
+# 第一批未成交摸段高 → 撤掉 entry 限价单，不 place 0 量市价单（孤儿单残留 bug）
+# ─────────────────────────────────────────────────────────
+def test_close_unfilled_first_batch_cancels_entry_order():
+    ex = MockExchange()
+    ex.auto_fill_limit = False  # 第一批不成交
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    sig = make_sig()
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+    entry_oid = t.entry_order_id
+    assert entry_oid is not None and entry_oid in ex.orders, "第一批限价单应已挂出"
+
+    # 摸段高触发 CLOSE（但第一批没成交）
+    w._execute_action(t, Action(type="CLOSE", qty_ratio=1.0, price=110.0))
+
+    # 关键断言 1：entry 限价单应被撤（不再残留孤儿单）
+    assert entry_oid not in ex.orders, "未成交的 entry 限价单应被撤掉，不能残留"
+    # 关键断言 2：trade 被清理
+    assert state.get("BTCUSDT", "LONG") is None, "未成交摸段高的 trade 应被清理"
+    # 关键断言 3：不应产生 0 量市价单（旧代码 place 0 量市价单的 bug）
+    for oid, o in ex.orders.items():
+        assert o.get("origQty", 0) > 0, f"不应有 0 量订单残留，order={o}"
+
+
+# ─────────────────────────────────────────────────────────
+# 第二批挂单未成交 + 收复 entry → CANCEL_SECOND 撤单（吃收复机会已错过）
+# 场景：K线收盘跌破 low1 触发 ADD，但收盘价已在 low1 上方，第二批挂 @ low1 未成交，
+#       价格一路上涨收复 entry 不再回落 → 第二批永远成交不了，应撤单。
+# ─────────────────────────────────────────────────────────
+def test_cancel_second_when_unfilled_and_recovered():
+    ex = MockExchange()
+    ex.auto_fill_limit = True  # 第一批成交，第二批手动控制
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    sig = make_sig()  # LONG entry=100 low1=99
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+    w._manage_positions()  # 第一批成交
+
+    # 手动挂第二批（模拟破 low1 触发 ADD），但不让它成交
+    w._open_second(t)
+    assert t.entry2_order_id is not None, "第二批应已挂出"
+    # 第二批未成交
+    assert t.second_filled_qty <= 0
+
+    # 构造「收复 entry」的 K 线（high >= entry=100），触发 on_bar_position
+    import src.strategy.indicators as ind
+    full_bars = [{"t": i * 300000, "o": 100.0, "h": 100.5, "l": 99.5, "c": 100.0, "v": 1.0}
+                 for i in range(30)]
+    full_bars[-1] = {"t": 29 * 300000, "o": 100.0, "h": 101.0, "l": 100.0, "c": 100.5, "v": 1.0}  # high 收复 entry
+    closes = [b["c"] for b in full_bars]
+    ema = ind.calc_ema(closes, ind.EMA_PERIOD)
+    atr = ind.calc_atr(full_bars, ind.ATR_PERIOD)
+
+    actions = w.strategy.on_bar_position(t, full_bars, ema, atr)
+    assert any(a.type == "CANCEL_SECOND" for a in actions), \
+        "第二批未成交且已收复 entry 应产出 CANCEL_SECOND 动作"
+
+    # 执行 CANCEL_SECOND
+    for a in actions:
+        if a.type == "CANCEL_SECOND":
+            w._execute_action(t, a)
+
+    # 关键断言：第二批挂单被撤、字段复位，之后可重新挂第二批
+    assert t.entry2_order_id is None, "第二批挂单应被撤"
+    assert t.second_added is False, "second_added 应复位（之后跌破 low1 可重挂）"

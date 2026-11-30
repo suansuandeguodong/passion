@@ -120,6 +120,20 @@ class TwoBatchStrategy(Strategy):
                                       price=trade.low1))
                 return actions
 
+            # 2b. 第二批已挂但「未成交」，且已收复 entry → 撤掉第二批挂单。
+            #     场景：K 线收盘跌破 low1 触发 ADD，但收盘价已回到 low1 上方（甚至更高），
+            #     第二批 BUY @ low1 挂出后价格一路上涨收复 entry、不再回落到 low1 → 永远成交不了。
+            #     此时「吃收复利润」的机会已错过，应撤销第二批挂单，避免孤儿单一直挂着。
+            #     注：必须放在「等拐头结算 low2」之前——第二批未成交时只有 30% 仓位，
+            #     等拐头结算 low2（保护 70% 仓位）没有意义，收复才是决定性的命运转折。
+            if (trade.second_added and not trade.second_reduced
+                    and trade.second_filled_qty <= 0 and trade.entry2_order_id is not None
+                    and high >= trade.entry_price):
+                actions.append(Action(type="CANCEL_SECOND", price=trade.low1))
+                trade.low2_waiting = False
+                trade.low2_running = None
+                return actions
+
             # 3. 等拐头态：跟踪运行最低点，出现第二个拐头 → 结算 low2
             if trade.low2_waiting and trade.low2 is None:
                 if trade.low2_running is None:
@@ -133,7 +147,7 @@ class TwoBatchStrategy(Strategy):
                     actions.append(Action(type="SET_STOP", stop_price=trade.low2))
                     return actions
 
-            # 4. 已加第二批未减：收复 entry → 减第二批（止损上移由 exec 处理）
+            # 4. 已加第二批已成交未减：收复 entry → 减第二批（止损上移由 exec 处理）
             if trade.second_added and not trade.second_reduced and high >= trade.entry_price:
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
                                       price=trade.entry_price))
@@ -157,6 +171,15 @@ class TwoBatchStrategy(Strategy):
                 actions.append(Action(type="ADD", qty_ratio=self.second_batch,
                                       price=trade.low1))
                 return actions
+            # 2b. 第二批已挂但「未成交」，且已收复 entry → 撤掉第二批挂单（做空镜像）。
+            #     必须放在「等拐头结算 high2」之前（同做多，第二批未成交时等 high2 无意义）。
+            if (trade.second_added and not trade.second_reduced
+                    and trade.second_filled_qty <= 0 and trade.entry2_order_id is not None
+                    and low <= trade.entry_price):
+                actions.append(Action(type="CANCEL_SECOND", price=trade.low1))
+                trade.low2_waiting = False
+                trade.low2_running = None
+                return actions
             # 3. 等拐头态：出现第二个拐头（由涨转跌）→ 结算 high2
             if trade.low2_waiting and trade.low2 is None:
                 if trade.low2_running is None:
@@ -169,7 +192,7 @@ class TwoBatchStrategy(Strategy):
                     trade.low2_waiting = False
                     actions.append(Action(type="SET_STOP", stop_price=trade.low2))
                     return actions
-            # 4. 已加第二批未减：收复 entry（close<entry）→ 减第二批
+            # 4. 已加第二批已成交未减：收复 entry（close<entry）→ 减第二批
             if trade.second_added and not trade.second_reduced and low <= trade.entry_price:
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
                                       price=trade.entry_price))

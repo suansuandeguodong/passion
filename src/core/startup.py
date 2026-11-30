@@ -105,7 +105,26 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
                       low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
                       pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                       force_seventy=False)
-    # 已破 low1：find the turn that first broke low1，确定 low2。
+    # 已破 low1：先判断「破 low1 之后是否已经收复过 entry」。
+    # 收复 = 从「第一次跌破 low1」那根 K 线起到当前，存在某根 high >= entry。
+    # 若已收复，说明这个信号已经走过「破低→加第二批→收复→减仓」的完整生命周期，
+    # 现在只剩 30% 底仓 + 止损 low1∓0.5ATR 的形态，冷启动应按已减仓处理，
+    # 而不是 force_seventy 开 70%（否则重仓+宽止损进场，资金风险）。
+    _break_idx = None
+    for _k in range(ft, n):
+        if bars[_k]["l"] < low1:
+            _break_idx = _k
+            break
+    if _break_idx is not None:
+        # 收复观察窗口从「破 low1 那根之后」开始（_break_idx+1），排除「同一根 K 线内
+        # 先破 low1 又拉回 entry」的瞬时假象，让「收复」是真正的「破位后下一根才回到 entry」。
+        for _k in range(_break_idx + 1, n):
+            if bars[_k]["h"] >= entry:
+                return Signal(symbol=symbol, direction="LONG", entry_price=entry,
+                              low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
+                              pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
+                              force_seventy=False, recovered=True)
+    # 未收复：find the turn that first broke low1，确定 low2。
     # low2 = min(low[ft+1 .. t_break])，其中 t_break 是「第一次跌破 low1 的拐头」。
     # 注意不能简单取「ft 之后第一个拐头」当 ft2 —— 第二次、第三次拐头可能都没破 low1，
     # 要一直找到第一次破位的那次拐头（BLUR 实盘：第 2~6 次拐头都没破，第 7 次才破）。
@@ -148,7 +167,23 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
                       low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
                       pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                       force_seventy=False)
-    # 已破 high1：找第一次涨破 high1 的拐头，确定 high2。
+    # 已破 high1：先判断「破 high1 之后是否已经收复过 entry」。
+    # 做空镜像：收复 = 从「第一次涨破 high1」那根 K 线起到当前，存在某根 low <= entry。
+    # 已收复 → 按已减仓处理，只开 30% 底仓，止损 low1(=high1)+0.5ATR。
+    _break_idx = None
+    for _k in range(ft, n):
+        if bars[_k]["h"] > high1:
+            _break_idx = _k
+            break
+    if _break_idx is not None:
+        # 同做多：收复观察窗口从「涨破 high1 那根之后」开始，排除同根 K 线内的瞬时假象。
+        for _k in range(_break_idx + 1, n):
+            if bars[_k]["l"] <= entry:
+                return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
+                              low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
+                              pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
+                              force_seventy=False, recovered=True)
+    # 未收复：找第一次涨破 high1 的拐头，确定 high2。
     t_break = _find_first_break_turn(ema, bars, ft, n - 1, False, high1)
     if t_break is None:
         return Signal(symbol=symbol, direction="SHORT", entry_price=entry,

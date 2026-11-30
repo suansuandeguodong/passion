@@ -295,3 +295,45 @@ def test_reconcile_no_false_drift_on_price_move():
     # 价格波动不改变「该保护的名义额目标」，remain 应保持稳定
     assert abs(remain_after - remain_before) < 0.01, \
         f"价格下跌导致 remain 被误缩水：before={remain_before}, after={remain_after}"
+
+
+# ── R5b：第二批止盈全成交后 remain 应归零（不做名义额减法，避免价差残留）──
+def test_tp_full_fill_zeros_remain_no_notional_drift():
+    """SWARMS 实锤：第二批止盈单 TP2 全成交（5043 币 @ entry 0.007111 = 35.858U），
+    但 tp2_qty 存的是「目标名义额 36.30U」（第二批开仓以 low1=0.007198 换算成 5043 币），
+    两者价差 0.442U 让 second_remain 残留 → remain_qty 多算 ~61.6 币，对账差异刷屏。
+
+    修复：remain 反推改「币数量减法」（第二批实际成交币数 - 止盈已平仓币数），
+    全成交时 remain_coins=0 → second_remain=0，精确归零，不再有价差残留。
+    """
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker = make_worker(ex)
+
+    # 做多第一批成交，再手动补第二批成交（模拟 force_seventy 两批都成交）
+    sig = make_sig(entry=100.0, low1=99.0)
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+    w._manage_positions()  # 第一批成交 + 挂 TP
+
+    # 手动加第二批并成交
+    w._open_second(t)
+    assert t.entry2_order_id is not None
+    ex._fill_order(t.entry2_order_id, t.second_batch_qty / t.low1)  # 第二批按 low1 换算币数成交
+    w._poll_fills(t)
+
+    # 两批实际成交币数都应 > 0
+    assert t.first_filled_coins > 0 and t.second_filled_coins > 0, \
+        f"两批都应成交，first={t.first_filled_coins}, second={t.second_filled_coins}"
+
+    # 第二次对账挂 TP2，然后让 TP2 全成交
+    w._reconcile(t)
+    tp2_id = t.tp2_order_id
+    assert tp2_id is not None, "第二批止盈单应已挂出"
+    ex._fill_order(tp2_id, t.second_filled_coins)  # TP2 完全成交 = 第二批全部币数
+
+    w._reconcile(t)
+
+    # 关键断言：第二批止盈全成交后，second_remain 应 ≈ 0（币数减法，无价差残留）
+    assert abs(t.second_remain) < 1e-6, \
+        f"第二批止盈全成交后 second_remain 应归零，实际 {t.second_remain}（价差残留 bug）"

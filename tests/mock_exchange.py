@@ -150,9 +150,9 @@ class MockExchange:
     def query_order(self, symbol, order_id) -> Dict:
         if order_id in self.orders:
             o = self.orders[order_id]
-            # 模拟币安：完全成交/撤单后，普通 order 查询可能消失
-            if o["status"] in ("FILLED", "CANCELED"):
-                return {"__order_gone__": True}
+            # 模拟真实币安：完全成交(FILLED)/撤单(CANCELED)后，/fapi/v1/order 查询
+            # 仍返回该订单的真实状态（status=FILLED + executedQty），只有「订单不存在」才 gone。
+            # （testnet 实测结论：FILLED → status=FILLED，非 gone；-2013 才是订单不存在。）
             return dict(o)
         return {"__order_gone__": True}  # 订单不存在
 

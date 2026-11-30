@@ -35,6 +35,13 @@ class SignalWorker(threading.Thread):
         self.state = state
         self.judge_workers = judge_workers
         self.stop_event = stop_event or threading.Event()
+        # 打印去重：记录已打印过「识别日志」的 (symbol, direction, bar_time)。
+        # 目的：满仓等待期间，同一拐头（bar_time 不变）的信号每根 K 线都被重新识别，
+        # 若每次都 print + 写 lifecycle，会无限刷屏、无限堆积日志。这里只去重「打印/日志」，
+        # 不去重「入队」——入队必须保持原样，才能让 exec 在仓位空出来后捕捉到还活着的信号；
+        # exec 每 15 秒 get_nowait 清空队列，多入队几次无害。
+        self._seen_signals = set()
+        self._seen_lock = threading.Lock()
 
     def _judge_one(self, symbol: str, bars: list):
         """判断单个币：开仓信号 + 持仓管理动作。CPU 密集，可并发。"""
@@ -52,16 +59,26 @@ class SignalWorker(threading.Thread):
                 already = (self.state is not None and self.state.is_bar_opened(
                     symbol, sig.direction, getattr(sig, "bar_time", None)))
                 if not already:
-                    print(f'  [信号] {symbol} {sig.direction} 拐头@{sig.entry_price:.6g} '
-                          f'低点{sig.low1:.6g} disp={sig.seg_disp:.2f} pull={sig.pull}', flush=True)
-                    LifecycleLog.log(symbol, sig.direction, "", "SIGNAL", "identified",
-                                     preconditions="evaluate_entry 识别出开仓信号（段位移>=3 且回调<=6）",
-                                     params={"entry": sig.entry_price, "low1": sig.low1,
-                                             "seg_high": sig.seg_high, "seg_low": sig.seg_low,
-                                             "seg_disp": sig.seg_disp, "pull": sig.pull,
-                                             "atr": sig.atr, "bar_time": sig.bar_time,
-                                             "force_seventy": sig.force_seventy})
                     self.signal_queue.put(sig)
+                    # 打印/日志去重：同一拐头 (symbol, direction, bar_time) 只打印一次，
+                    # 避免满仓等待期间同一信号每根 K 线刷屏。入队仍每次执行（见 __init__ 注释）。
+                    seen_key = (symbol, sig.direction, getattr(sig, "bar_time", None))
+                    first_seen = False
+                    with self._seen_lock:
+                        if seen_key not in self._seen_signals:
+                            self._seen_signals.add(seen_key)
+                            first_seen = True
+                    if first_seen:
+                        print(f'  [信号] {symbol} {sig.direction} 拐头@{sig.entry_price:.6g} '
+                              f'低点{sig.low1:.6g} disp={sig.seg_disp:.2f} pull={sig.pull}', flush=True)
+                        LifecycleLog.log(symbol, sig.direction, "", "SIGNAL", "identified",
+                                         preconditions="evaluate_entry 识别出开仓信号（段位移>=3 且回调<=6）",
+                                         params={"entry": sig.entry_price, "low1": sig.low1,
+                                                 "seg_high": sig.seg_high, "seg_low": sig.seg_low,
+                                                 "seg_disp": sig.seg_disp, "pull": sig.pull,
+                                                 "atr": sig.atr, "bar_time": sig.bar_time,
+                                                 "force_seventy": sig.force_seventy,
+                                                 "recovered": getattr(sig, "recovered", False)})
 
             # 2. 持仓管理（收盘驱动）：对该 symbol 的所有活跃持仓跑 on_bar_position
             if self.state is not None:

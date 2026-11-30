@@ -83,11 +83,21 @@ class ExecWorker(threading.Thread):
             return False
 
         atr = getattr(sig, "atr", 0.0) or 0.0
-        # 初始止损价 = entry ∓ 4ATR（提前算好，用于开仓前失效判断）
-        if direction == "LONG":
-            stop_price = self.broker.round_price(symbol, entry - self.init_stop_atr * atr, "DOWN")
+        # 初始止损价：
+        #   - 普通第一批：entry ∓ 4ATR
+        #   - 冷启动「已收复 entry」：low1 ∓ 0.5ATR（已减仓底仓形态，止损应紧贴 low1，
+        #     而非宽 4ATR —— 这是「收复减仓」后的正确止损位，与 REDUCE 动作一致）。
+        recovered = getattr(sig, "recovered", False)
+        if recovered:
+            if direction == "LONG":
+                stop_price = self.broker.round_price(symbol, sig.low1 - 0.5 * atr, "DOWN")
+            else:
+                stop_price = self.broker.round_price(symbol, sig.low1 + 0.5 * atr, "UP")
         else:
-            stop_price = self.broker.round_price(symbol, entry + self.init_stop_atr * atr, "UP")
+            if direction == "LONG":
+                stop_price = self.broker.round_price(symbol, entry - self.init_stop_atr * atr, "DOWN")
+            else:
+                stop_price = self.broker.round_price(symbol, entry + self.init_stop_atr * atr, "UP")
 
         # 方案B：开仓前判断止损价是否已被当前标记价穿过，穿过则信号失效，放弃开仓，避免裸仓。
         mark = self.broker.client.get_mark_price(symbol)
@@ -311,18 +321,11 @@ class ExecWorker(threading.Thread):
                 # 记录第二批实际成交币数（止盈单锚定它）。
                 if executed > 0:
                     trade.second_filled_coins = executed
-                if status in ("NEW", "PARTIALLY_FILLED"):
-                    if time.time() - trade.open_time > self.cancel_timeout_sec:
-                        self.broker.cancel_order(trade.symbol, trade.entry2_order_id)
-                        TradeLog.log("CANCEL", trade.symbol, trade.trade_id,
-                                     trade.direction, reason="second_timeout")
-                        LifecycleLog.log(trade.symbol, trade.direction, trade.trade_id,
-                                         "SECOND_ORDER", "timeout_cancel",
-                                         preconditions="第二批限价单超时未成交，撤单",
-                                         params={"status": status,
-                                                 "elapsed": time.time() - trade.open_time,
-                                                 "timeout": self.cancel_timeout_sec},
-                                         order={"orderId": trade.entry2_order_id})
+                # 第二批不再用 900 秒超时撤单：
+                # 第二批是「破 low1 后等价格回落到 low1」的加仓单，可能挂数小时/数天才成交。
+                # 900 秒超时撤单会错误地撤掉「还在等回落」的第二批，且撤单后 second_added/
+                # entry2_order_id 不复位 → 第二批永久丢失（错过 40% 加仓，testnet 实锤）。
+                # 改为信号驱动：由「成交」或「收复 entry」等信号状态决定去留（后续逐步接入）。
 
     def _query_true_filled(self, trade: Trade, order_id):
         """订单消失时，用 userTrades 按 orderId 精确反查该订单真实成交额，返回 (USDT名义额, 币数量)。
@@ -463,9 +466,17 @@ class ExecWorker(threading.Thread):
                                      params={"status": st, "old_tp_order_id": r.get("orderId")})
                 else:
                     exec_qty = float(r.get("executedQty", 0) or 0)
-                    avg_price = float(r.get("avgPrice", 0) or 0) or trade.seg_high
-                    exec_notional = self.risk.qty_to_notional(exec_qty, avg_price)
-                    first_remain = max(0.0, trade.tp_qty - exec_notional)
+                    # 用「币数量」反推第一批剩余，而非「名义额减法」。
+                    # 原 tp_qty 是目标名义额，TP 成交名义额 = exec_qty×成交价，两者因
+                    # 挂单价(seg_low/seg_high)≠开仓价而有固定差额，导致 remain 残留假值
+                    # （SWARMS 实锤：第二批 remain 残留 0.442U ≈ 61.6 币，对账差异刷屏）。
+                    # 币数域无此问题：剩余币数 = 该批实际成交币数 - 止盈已平仓币数。
+                    # 边界保护：若 first_filled_coins>0（币数已追踪），才做币数减法；
+                    # 否则（冷启动兜底挂 TP 时币数可能缺失）退回第 4 步 filled_qty 兜底，避免误归零。
+                    if trade.first_filled_coins > 0:
+                        e1 = trade.entry_price or trade.low1 or 1.0
+                        remain_coins = max(0.0, trade.first_filled_coins - exec_qty)
+                        first_remain = remain_coins * e1
         if trade.tp2_order_id is not None:
             r = self.broker.query_order(symbol, trade.tp2_order_id)
             if r and "__order_gone__" in r:
@@ -479,9 +490,12 @@ class ExecWorker(threading.Thread):
                                      params={"status": st, "old_tp2_order_id": r.get("orderId")})
                 else:
                     exec_qty = float(r.get("executedQty", 0) or 0)
-                    avg_price = float(r.get("avgPrice", 0) or 0) or trade.entry_price
-                    exec_notional = self.risk.qty_to_notional(exec_qty, avg_price)
-                    second_remain = max(0.0, trade.tp2_qty - exec_notional)
+                    # 同第一批：用「币数量」反推第二批剩余，避免名义额减法的价差残留。
+                    # 边界保护：second_filled_coins>0 才做币数减法，否则退回第 4 步兜底。
+                    if trade.second_filled_coins > 0:
+                        e2 = trade.low1 or trade.entry_price or 1.0
+                        remain_coins = max(0.0, trade.second_filled_coins - exec_qty)
+                        second_remain = remain_coins * e2
 
         # 4. 止盈单尚未挂时（首次），剩余 = 开仓成交
         if trade.tp_order_id is None:
@@ -716,6 +730,21 @@ class ExecWorker(threading.Thread):
 
         if act.type == "ADD":
             self._open_second(trade)
+        elif act.type == "CANCEL_SECOND":
+            # 第二批挂单未成交但信号已收复 entry → 撤掉第二批挂单，释放「吃收复」的无效等待。
+            # 撤单后 second_added 置 False、entry2_order_id 清空，若之后价格又跌破 low1
+            # 仍可重新触发 ADD（on_bar_position line 118 的 if not second_added）。
+            if trade.entry2_order_id is not None:
+                self.broker.cancel_order(symbol, trade.entry2_order_id)
+                TradeLog.log("CANCEL", symbol, trade.trade_id, direction,
+                             reason="second_recovered_unfilled")
+            trade.entry2_order_id = None
+            trade.second_added = False
+            trade.low2_waiting = False
+            trade.low2_running = None
+            LifecycleLog.log(symbol, direction, trade.trade_id, "SECOND_ORDER", "cancel_recovered",
+                             preconditions="第二批挂单未成交且已收复 entry，撤单（吃收复机会已错过）",
+                             params={"second_filled_qty": trade.second_filled_qty})
         elif act.type == "REDUCE":
             # 收复：第二批已由止盈单 @ entry 自动成交，这里更新止损价到 low1∓0.5ATR。
             # 注意：on_bar_position 产生 REDUCE action 时已经用 second_reduced 去重
@@ -769,11 +798,33 @@ class ExecWorker(threading.Thread):
             # 这是「下单边界」，市价单要币数量。
             pos = self.broker.client.get_position(symbol)
             total = abs(float(pos.get("positionAmt", 0))) if pos else 0.0
+            # 先撤未成交的开仓限价单（第一批/第二批若还在等成交，摸段高意味着「吃段高/收复」
+            # 的入场时机已错过，不该继续挂着占名额/占资金）。
+            # （实盘：第一批挂 @ entry 冲上段高未回踩时，CLOSE 会走到 total=0 的兜底，
+            #   旧代码 place 一个 0 量市价单但从不撤 entry 限价单 → 孤儿单残留。）
+            for oid in (trade.entry_order_id, trade.entry2_order_id):
+                if oid is None:
+                    continue
+                rr = self.broker.query_order(symbol, oid)
+                if rr and "__order_gone__" not in rr:
+                    st = rr.get("status", "")
+                    if st in ("NEW", "PARTIALLY_FILLED"):
+                        self.broker.cancel_order(symbol, oid)
             if total <= 0:
-                # 兜底：持仓已清零但本地还记着 USDT 名义额，按标记价反推币数量
-                mark = self.broker.client.get_mark_price(symbol) or trade.entry_price
-                remain_usdt = trade.first_remain + trade.second_remain
-                total = self.risk.notional_to_qty(symbol, remain_usdt, mark)
+                # 本来就没有持仓（第一批/第二批都未成交就摸段高）→ 不 place 0 量市价单，
+                # 直接撤掉所有挂单 + 标记 CLOSED + remove，避免孤儿单残留。
+                self._cancel_all_orders(trade)
+                trade.state = "CLOSED"
+                trade.close_time = time.time()
+                trade.close_reason = "tp_no_fill"
+                self.state.remove(symbol, direction)
+                TradeLog.log("CLOSE", symbol, trade.trade_id, direction, reason="tp_no_fill")
+                LifecycleLog.log(symbol, direction, trade.trade_id, "CLOSED", "enter",
+                                 preconditions="摸段高/段低但无持仓（未成交即止盈），撤所有挂单并清理",
+                                 params={"close_reason": "tp_no_fill",
+                                         "filled_qty": trade.filled_qty,
+                                         "second_filled_qty": trade.second_filled_qty})
+                return
             r = self.broker.place_market_order(symbol, exit_side, total, pos_side)
             if r:
                 # 平仓后必须撤掉该 trade 的止损单 + 止盈单，否则成孤儿单
@@ -818,6 +869,16 @@ class ExecWorker(threading.Thread):
             #    关键：notional 有符号（做多正、做空负），必须用 != 0 而非 > 0，
             #    否则做空持仓（负 notional）被误判「无持仓」→ 不挂止损/止盈（IDOL/VELVET 实锤）。
             if notional != 0:
+                self._reconcile(trade)
+                continue
+            # 2.5 已成过交（filled_qty>0 或 second_filled_qty>0）但交易所持仓归零 → 这是「已平仓」，
+            #    不是 ghost。必须走 _reconcile，让它第一步「amt==0 → 撤止损/止盈 + remove」把
+            #    这个已平仓的 trade 清出 state.trades。
+            #    （TRX 实锤：成交后止损/止盈触发市价平仓 → notional=0，但 filled_qty>0，
+            #     旧逻辑两个分支都不进 → trade 残留占满 max_positions，新信号 BTW/ICNT/SEI 全被拦。）
+            filled_any = (float(trade.filled_qty or 0) > 0
+                          or float(trade.second_filled_qty or 0) > 0)
+            if filled_any:
                 self._reconcile(trade)
                 continue
             # 3. 无持仓 + 零成交 → ghost 仓位清理（根治「超时撤单占满 max_positions」）。
