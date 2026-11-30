@@ -18,6 +18,7 @@ import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+from src.core.logger import LifecycleLog
 from src.strategy.indicators import calc_ema, calc_atr, EMA_PERIOD, ATR_PERIOD
 
 
@@ -45,9 +46,22 @@ class SignalWorker(threading.Thread):
             # 1. 找新开仓信号
             sig = self.strategy.on_bar(symbol, bars, ema, atr)
             if sig is not None:
-                print(f'  [信号] {symbol} {sig.direction} 拐头@{sig.entry_price:.6g} '
-                      f'低点{sig.low1:.6g} disp={sig.seg_disp:.2f} pull={sig.pull}', flush=True)
-                self.signal_queue.put(sig)
+                # 去重（根治「开仓后信号反复识别刷屏」）：若该 (symbol, direction, bar_time)
+                # 已经开过仓（is_bar_opened），说明这是同一个拐头信号被重复识别，
+                # 跳过 put/日志；但不影响下面的持仓管理（on_bar_position 仍要跑）。
+                already = (self.state is not None and self.state.is_bar_opened(
+                    symbol, sig.direction, getattr(sig, "bar_time", None)))
+                if not already:
+                    print(f'  [信号] {symbol} {sig.direction} 拐头@{sig.entry_price:.6g} '
+                          f'低点{sig.low1:.6g} disp={sig.seg_disp:.2f} pull={sig.pull}', flush=True)
+                    LifecycleLog.log(symbol, sig.direction, "", "SIGNAL", "identified",
+                                     preconditions="evaluate_entry 识别出开仓信号（段位移>=3 且回调<=6）",
+                                     params={"entry": sig.entry_price, "low1": sig.low1,
+                                             "seg_high": sig.seg_high, "seg_low": sig.seg_low,
+                                             "seg_disp": sig.seg_disp, "pull": sig.pull,
+                                             "atr": sig.atr, "bar_time": sig.bar_time,
+                                             "force_seventy": sig.force_seventy})
+                    self.signal_queue.put(sig)
 
             # 2. 持仓管理（收盘驱动）：对该 symbol 的所有活跃持仓跑 on_bar_position
             if self.state is not None:
@@ -56,6 +70,20 @@ class SignalWorker(threading.Thread):
                         continue
                     actions = self.strategy.on_bar_position(trade, bars, ema, atr)
                     for act in actions:
+                        # 记录持仓管理动作的触发上下文（收盘价/最高最低/entry/low1 等）
+                        last = bars[-1]
+                        LifecycleLog.log(symbol, trade.direction, trade.trade_id,
+                                         "ACTION_" + act.type, "raised",
+                                         preconditions="on_bar_position 触发该动作",
+                                         params={"close": last.get("c"), "high": last.get("h"),
+                                                 "low": last.get("l"),
+                                                 "entry": trade.entry_price, "low1": trade.low1,
+                                                 "seg_high": trade.seg_high, "seg_low": trade.seg_low,
+                                                 "current_stop": trade.current_stop,
+                                                 "second_added": trade.second_added,
+                                                 "second_reduced": trade.second_reduced,
+                                                 "low2": trade.low2, "low2_waiting": trade.low2_waiting,
+                                                 "act_price": act.price, "act_stop": act.stop_price})
                         # 把 (trade, act) 一起投递给 exec_worker 执行
                         self.action_queue.put((trade.symbol, trade.direction, act))
         except Exception as e:

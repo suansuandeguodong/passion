@@ -33,19 +33,31 @@ class RiskManager:
             return 0.0
 
     def compute_notional(self, ratio: float) -> float:
-        """一笔的名义金额 = 钱包余额 × 比例。"""
+        """一笔的名义金额（USDT）= 钱包余额 × 比例。这是仓位大小的唯一口径。"""
         return self.wallet_balance() * ratio
 
     def compute_qty(self, symbol: str, price: float, ratio: float = None) -> float:
         """
-        数量 = (钱包余额 × 比例) / 价格，向下对齐 stepSize。
-        ratio 默认第一批比例 0.30。
+        开仓单要求的币数量 = (钱包余额 × 比例) / 价格，向下对齐 stepSize。
+
+        注意：这是「下单边界」的换算（币安下单要币数量）。内部业务口径一律用
+        USDT 名义额（compute_notional），不要用手里的数量反过来推挤。
         """
         if ratio is None:
             ratio = self.first_batch
         notional = self.compute_notional(ratio)
         qty = notional / price if price > 0 else 0.0
         return self.broker.round_qty(symbol, qty)
+
+    def qty_to_notional(self, qty: float, price: float) -> float:
+        """币数量 → USDT 名义额（用给定价格）。"""
+        return float(qty) * float(price)
+
+    def notional_to_qty(self, symbol: str, notional: float, price: float) -> float:
+        """USDT 名义额 → 币数量（对齐 stepSize）。下单边界用它。"""
+        if price <= 0:
+            return 0.0
+        return self.broker.round_qty(symbol, notional / price)
 
     def effective_leverage(self, symbol: str) -> int:
         """取 全局配置杠杆 与 该币最大杠杆 的较小值。"""

@@ -111,13 +111,13 @@ class TwoBatchStrategy(Strategy):
                 return actions
 
             # 2. 未加第二批：跌破 low1 → 加第二批
+            #    注：不要在这里提前置 second_added/low2_waiting —— second_added 是「第二批单
+            #    是否已挂出」的事实标志，应由 exec._open_second 挂单成功后才置（并去重用
+            #    entry2_order_id）。此处提前置位会让 exec._open_second 的 second_added 短路
+            #    误 return → 第二批永不挂出（FOGO 实盘只开 30% 的根因）。
             if not trade.second_added and low < trade.low1:
                 actions.append(Action(type="ADD", qty_ratio=self.second_batch,
                                       price=trade.low1))
-                # 置等拐头态（在 exec _open_second 时也会置，这里提前置保证一致）
-                trade.second_added = True
-                trade.low2_waiting = True
-                trade.low2_running = trade.low1
                 return actions
 
             # 3. 等拐头态：跟踪运行最低点，出现第二个拐头 → 结算 low2
@@ -138,6 +138,11 @@ class TwoBatchStrategy(Strategy):
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
                                       price=trade.entry_price))
                 trade.second_reduced = True
+                # 关键：收复 = 走「收复减仓」命运，low2 追踪必须终止，
+                # 否则 low2_waiting 残留 → 后续拐头仍结算 low2 并发 SET_STOP，
+                # 把止损从 low1−0.5ATR 回退覆盖成 low2（做多止损往下回退，DOGE 实锤）。
+                trade.low2_waiting = False
+                trade.low2_running = None
                 return actions
 
         else:  # SHORT
@@ -146,12 +151,11 @@ class TwoBatchStrategy(Strategy):
                 actions.append(Action(type="CLOSE", qty_ratio=1.0, price=trade.seg_low))
                 return actions
             # 2. 未加第二批：涨破 high1(=low1) → 加第二批
+            #    注：同做多，不提前置 second_added，交给 exec._open_second 挂单成功后置位，
+            #    否则 second_added 短路导致第二批永不挂出。
             if not trade.second_added and high > trade.low1:
                 actions.append(Action(type="ADD", qty_ratio=self.second_batch,
                                       price=trade.low1))
-                trade.second_added = True
-                trade.low2_waiting = True
-                trade.low2_running = trade.low1
                 return actions
             # 3. 等拐头态：出现第二个拐头（由涨转跌）→ 结算 high2
             if trade.low2_waiting and trade.low2 is None:
@@ -170,6 +174,9 @@ class TwoBatchStrategy(Strategy):
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
                                       price=trade.entry_price))
                 trade.second_reduced = True
+                # 做空镜像：收复后终止 high2 追踪，避免止损回退。
+                trade.low2_waiting = False
+                trade.low2_running = None
                 return actions
 
         return actions

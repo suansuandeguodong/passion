@@ -25,7 +25,30 @@ def _load_yaml() -> Dict[str, Any]:
 
 # 模块加载即读配置 + 环境变量
 _RAW = _load_yaml()
-load_dotenv(BASE_DIR / ".env")
+
+
+def _load_env():
+    """按 testnet 配置决定加载哪个 .env。
+
+    关键（本次实盘踩坑）：api key 要跟 testnet 开关匹配。
+      - testnet=True   → 加载 .env.testnet（testnet key）
+      - testnet=False  → 加载 .env（主网 key）
+    否则用主网 key 调 testnet 接口 → 401 -2015 Invalid API-key。
+    环境变量已在 shell 里显式 set 时（如手动 BINANCE_API_KEY=... 启动），
+    由 load_dotenv 默认 override=False 保护，不会被文件覆盖。
+    """
+    testnet = _RAW.get("testnet", False)
+    env_path = BASE_DIR / (".env.testnet" if testnet else ".env")
+    if env_path.exists():
+        load_dotenv(env_path)
+    else:
+        # 兜底：找不到对应 .env 时退回到 .env（并告警到 stderr）
+        load_dotenv(BASE_DIR / ".env")
+        import sys
+        print(f"  [config] 未找到 {env_path.name}，回退到 .env", file=sys.stderr)
+
+
+_load_env()
 
 
 def get(key: str, default: Any = None) -> Any:

@@ -1,5 +1,8 @@
 .env
+.env.testnet
+.env.*
 __pycache__/
 *.pyc
 logs/
 *.jsonl
+config.yaml.*.bak

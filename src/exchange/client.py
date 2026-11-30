@@ -91,9 +91,16 @@ class BinanceFutures:
                 # 确定性错误：重试无意义，直接返回
                 if resp.status_code == 400:
                     text = resp.text
-                    if '"code":-2011' in text:
+                    # -2011 订单不存在（旧）/ -2013 订单不存在（实际规律）
+                    # 都表示「该订单已从订单簿消失」，不能据此判断是否成交，
+                    # 需调用方去查真实成交(userTrades)或持仓反推。
+                    if '"code":-2011' in text or '"code":-2013' in text:
                         return {"__order_gone__": True}
-                    if '"code":-4028' in text or '"code":-1106' in text:
+                    if ('"code":-4028' in text or '"code":-1106' in text
+                            or '"code":-4005' in text   # 数量超 max，重试无用
+                            or '"code":-1111' in text   # 精度错误，重试无用
+                            or '"code":-4014' in text   # 限价单价格错误，重试无用
+                            or '"code":-2019' in text): # 保证金不足，重试无用（等待资金到位才有意义）
                         return {}
 
                 print(f"  [CLIENT] {method} {path} HTTP {resp.status_code}: "

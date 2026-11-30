@@ -61,7 +61,7 @@ class Notifier:
             f"**🟢 开仓 {symbol}**\n"
             f"方向: {d}\n"
             f"入场价: {entry:.6g} USDT\n"
-            f"数量: {qty}\n"
+            f"名义额: {qty:.2f} USDT\n"
             f"交易ID: {trade_id}"
         )
 

@@ -26,7 +26,7 @@ from src.strategy.two_batch import TwoBatchStrategy
 from src.core.state import State
 from src.core.data_store import DataStore
 from src.core.risk import RiskManager
-from src.core.logger import setup_app_logger
+from src.core.logger import setup_app_logger, LifecycleLog
 from src.core.startup import judge_startup
 from src.core.notifier import Notifier
 from src.engine.data_worker import DataWorker
@@ -155,6 +155,13 @@ def main():
             sigs = judge_startup(sym, bars, get_float("two_batch.disp_min", 3.0),
                                   get_int("two_batch.pull_max", 6))
             for sig in sigs:
+                LifecycleLog.log(sig.symbol, sig.direction, "", "SIGNAL", "cold_start",
+                                 preconditions="冷启动 judge_startup 识别出补进场信号",
+                                 params={"entry": sig.entry_price, "low1": sig.low1,
+                                         "seg_high": sig.seg_high, "seg_low": sig.seg_low,
+                                         "seg_disp": sig.seg_disp, "pull": sig.pull,
+                                         "atr": sig.atr, "bar_time": sig.bar_time,
+                                         "force_seventy": sig.force_seventy})
                 signal_queue.put(sig)
                 _startup_sigs += 1
         logger.info("  冷启动完成: %d 个币预热, 补进场信号 %d 个, 耗时 %.1fs"

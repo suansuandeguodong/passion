@@ -88,3 +88,55 @@ class TradeLog:
         except Exception as e:
             # 日志失败不影响主流程
             print(f"  [日志] 写入失败: {e}")
+
+
+class LifecycleLog:
+    """生命周期状态细节日志（结构化 JSONL 状态流）。
+
+    每一行 = 一个「状态事件」，记录一个币(trade)在某个时刻：
+      - 处于哪个状态(state)
+      - 发生了什么(event)：enter / poll / filled / place_order / precheck 等
+      - 前置条件(preconditions)：为什么走到这一步（文字）
+      - 关键参数(params)：价格/数量/entry/low1/stop/订单状态等
+      - 订单快照(order)：相关订单的 status/executedQty/avgPrice
+
+    落盘到 logs/lifecycle.jsonl，按 trade_id 可聚合成整笔生命周期，
+    用于长时间跑完后按币逐状态复盘、脚本断言「该做没做/做了做错」。
+    """
+    _path = None
+
+    @classmethod
+    def _get_path(cls):
+        if cls._path is None:
+            _ensure_dir()
+            cls._path = LOG_DIR / "lifecycle.jsonl"
+        return cls._path
+
+    @classmethod
+    def log(cls, symbol: str, direction: str, trade_id: str,
+            state: str, event: str = "", preconditions: str = "",
+            params: dict = None, order: dict = None, note: str = ""):
+        rec = {
+            "ts": time.time(),
+            "ts_iso": datetime.now().isoformat(timespec="milliseconds"),
+            "symbol": symbol,
+            "direction": direction,
+            "trade_id": trade_id,
+            "state": state,
+            "event": event,
+        }
+        if preconditions:
+            rec["preconditions"] = preconditions
+        if params:
+            rec["params"] = params
+        if order:
+            rec["order"] = order
+        if note:
+            rec["note"] = note
+        try:
+            with open(cls._get_path(), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception as e:
+            print(f"  [生命周期日志] 写入失败: {e}")

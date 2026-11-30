@@ -58,6 +58,14 @@ class Broker:
                         ss = f.get("stepSize", "0")
                         if ss and ss != "0":
                             info["step_size"] = Decimal(ss)
+                    elif ft == "MARKET_LOT_SIZE":
+                        # 市价单（含 STOP_MARKET 触发后的市价成交）单笔数量上限。
+                        # 比 LOT_SIZE.maxQty 严得多，是止损单能否一次挂满的关键约束。
+                        mx = f.get("maxQty", "0")
+                        try:
+                            info["max_market_qty"] = float(mx)
+                        except (TypeError, ValueError):
+                            info["max_market_qty"] = None
                     elif ft == "MIN_NOTIONAL":
                         info["min_notional"] = float(f.get("notional", 5.0))
                 self._symbol_info[s["symbol"]] = info
@@ -86,6 +94,10 @@ class Broker:
         d = Decimal(str(qty))
         q = (d / step).to_integral_value(rounding=ROUND_DOWN)
         return float(q * step)
+
+    def get_max_market_qty(self, symbol: str) -> Optional[float]:
+        """该币单笔市价/止损单数量上限（MARKET_LOT_SIZE.maxQty）。None = 无此限制。"""
+        return self.get_symbol_info(symbol).get("max_market_qty")
 
     def get_min_notional(self, symbol: str) -> float:
         return self.get_symbol_info(symbol).get("min_notional", 5.0)
