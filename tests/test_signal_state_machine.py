@@ -345,3 +345,55 @@ def test_recovered_after_break_short():
     assert result is not None
     assert result.recovered is True, "涨破 high1 后收复 entry 应 recovered=True"
     assert result.force_seventy is False
+
+
+# ─────────────────────────────────────────────────────────
+# 冷启动 recovered 信号，收复之后又跌破 recovered 止损线（low1∓0.5ATR）→ 放弃信号
+# 实盘 TRUMPUSDT：破 low1 → 收复 entry → 又跌破 low1−0.5ATR(0.7345，实际跌到 0.732)，
+# 底仓在持仓中本应已止损离场，冷启动不该按 recovered 重新接回。
+# ─────────────────────────────────────────────────────────
+def test_recovered_then_break_stop_long_dropped():
+    """做多：收复 entry 之后，又跌破 recovered 止损(low1−0.5ATR) → 返回 None。"""
+    from src.core.startup import _evaluate_long
+
+    ema = [None] * 20
+    ema[0]=10.0; ema[1]=9.0; ema[2]=8.0; ema[3]=7.0; ema[4]=6.0; ema[5]=7.0  # ft=5
+    ema[6]=7.4; ema[7]=7.3; ema[8]=7.5   # 拐头@8
+    n = 11
+    low = [0.010]*n
+    low[2] = 0.00396          # low1
+    low[7] = 0.00390          # 破 low1
+    low[8] = 0.00393
+    low[9] = 0.00350          # 收复那根的 low，> 0.00346（止损），不破
+    low[10] = 0.00340         # 收复之后跌破 recovered 止损(0.00396-0.5=0.00346) → 应放弃
+    high = [0.0048]*n
+    high[9] = 0.0060          # bar[9] 收复 entry（> 0.005）
+    bars = [{"t":1700000000000+k*300000,"o":0.005,"h":high[k],"l":low[k],"c":0.005,"v":1.0}
+            for k in range(n)]
+    H = 1.0; L_seg = -1.0; a = 0.001   # a=0.001 → recovered_stop = 0.00396 - 0.0005 = 0.00346
+    result = _evaluate_long("X", bars, ema, 0, 0, H, L_seg, a, 6, n)
+    assert result is None, "收复后又跌破 recovered 止损(low1-0.5ATR)应放弃信号"
+
+
+def test_recovered_then_break_stop_short_dropped():
+    """做空镜像：收复 entry 之后，又涨破 recovered 止损(high1+0.5ATR) → 返回 None。"""
+    from src.core.startup import _evaluate_short
+
+    ema = [None] * 20
+    ema[0]=6.0; ema[1]=7.0; ema[2]=8.0; ema[3]=9.0; ema[4]=10.0; ema[5]=9.0  # ft=5 做空拐头
+    ema[6]=8.6; ema[7]=8.7; ema[8]=8.5   # 拐头@8
+    n = 11
+    high = [0.0030]*n
+    high[2] = 0.0040          # high1
+    high[7] = 0.0041          # 涨破 high1
+    high[8] = 0.00405
+    high[9] = 0.0042          # bar[9] 收复那根的高，< 0.0045（止损），不破
+    high[10] = 0.0046         # 收复之后涨破 recovered 止损(0.0040+0.5=0.0045) → 应放弃
+    entry = 0.0040
+    low = [0.0050]*n
+    low[9] = 0.0039           # bar[9] 收复 entry（<= 0.0040）
+    bars = [{"t":1700000000000+k*300000,"o":0.0040,"h":high[k],"l":low[k],"c":0.0040,"v":1.0}
+            for k in range(n)]
+    H = 1.0; L_seg = -1.0; a = 0.001   # a=0.001 → recovered_stop = 0.0040 + 0.0005 = 0.0045
+    result = _evaluate_short("X", bars, ema, 0, 0, H, L_seg, a, 6, n)
+    assert result is None, "收复后又涨破 recovered 止损(high1+0.5ATR)应放弃信号"

@@ -118,12 +118,26 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
     if _break_idx is not None:
         # 收复观察窗口从「破 low1 那根之后」开始（_break_idx+1），排除「同一根 K 线内
         # 先破 low1 又拉回 entry」的瞬时假象，让「收复」是真正的「破位后下一根才回到 entry」。
+        # 找到「第一次收复 entry」的那根 K 线 index，记下它，供后续检查「收复后是否又被止损」。
+        _recover_idx = None
         for _k in range(_break_idx + 1, n):
             if bars[_k]["h"] >= entry:
-                return Signal(symbol=symbol, direction="LONG", entry_price=entry,
-                              low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
-                              pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
-                              force_seventy=False, recovered=True)
+                _recover_idx = _k
+                break
+        if _recover_idx is not None:
+            # 关键修复（TRUMPUSDT 实锤）：recovered 信号表示「已破 low1 又收复 entry → 已减仓，
+            # 只剩 30% 底仓 + 止损 low1−0.5ATR」。但冷启动时若这个底仓在「收复之后」又跌破了
+            # 它自己的止损线（low1−0.5ATR），说明该底仓早就该在持仓中被打止损离场了。
+            # 冷启动若还按 recovered 重新接回，等于接一根已经断掉的线，是错的。
+            # 所以这里从「收复那根之后」扫到当前，若存在 low < low1−0.5ATR，放弃信号（返回 None）。
+            recovered_stop = low1 - 0.5 * a
+            for _k in range(_recover_idx + 1, n):
+                if bars[_k]["l"] < recovered_stop:
+                    return None  # 收复后的底仓已跌破产止损线，放弃信号
+            return Signal(symbol=symbol, direction="LONG", entry_price=entry,
+                          low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
+                          pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
+                          force_seventy=False, recovered=True)
     # 未收复：find the turn that first broke low1，确定 low2。
     # low2 = min(low[ft+1 .. t_break])，其中 t_break 是「第一次跌破 low1 的拐头」。
     # 注意不能简单取「ft 之后第一个拐头」当 ft2 —— 第二次、第三次拐头可能都没破 low1，
@@ -177,12 +191,23 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
             break
     if _break_idx is not None:
         # 同做多：收复观察窗口从「涨破 high1 那根之后」开始，排除同根 K 线内的瞬时假象。
+        _recover_idx = None
         for _k in range(_break_idx + 1, n):
             if bars[_k]["l"] <= entry:
-                return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
-                              low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
-                              pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
-                              force_seventy=False, recovered=True)
+                _recover_idx = _k
+                break
+        if _recover_idx is not None:
+            # 做空镜像（TRUMPUSDT 同源修复）：收复后的底仓止损 = high1+0.5ATR（Signal 里
+            # 存进 low1 字段）。若收复之后又涨破该止损线（high > high1+0.5ATR），说明底仓
+            # 已在该线被打止损，冷启动不应按 recovered 重新接回，放弃信号。
+            recovered_stop = high1 + 0.5 * a
+            for _k in range(_recover_idx + 1, n):
+                if bars[_k]["h"] > recovered_stop:
+                    return None  # 收复后的底仓已涨破止损线，放弃信号
+            return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
+                          low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
+                          pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
+                          force_seventy=False, recovered=True)
     # 未收复：找第一次涨破 high1 的拐头，确定 high2。
     t_break = _find_first_break_turn(ema, bars, ft, n - 1, False, high1)
     if t_break is None:
