@@ -163,22 +163,34 @@ class MockExchange:
             return {"__order_gone__": True} if o.get("algoStatus") == "CANCELED" else dict(o)
         return {"__order_gone__": True}  # algo 单不存在
 
-    def get_position(self, symbol) -> Optional[Dict]:
-        """返回 symbol 的持仓（双向时，这里简化返回第一个非零方向）。
+    def get_position(self, symbol, position_side=None) -> Optional[Dict]:
+        """返回 symbol 的持仓。
 
         模拟币安 /fapi/v2/account：position 对象带 positionAmt（币数量，做空为负）、
         notional（USDT 名义额 = abs(positionAmt) × markPrice，与币安语义一致）、markPrice。
+
+        指定 position_side 时精确匹配该方向，未指定时返回第一个非零方向（与真实 client.py
+        的语义一致，用于对齐生产代码的串仓修复）。
         """
+        mark = self._prices.get(symbol, 0.0)
+        if position_side is not None:
+            amt = self.get_position_amt(symbol, position_side)
+            if amt != 0:
+                return {
+                    "symbol": symbol, "positionSide": position_side,
+                    "positionAmt": amt,
+                    # 与真实币安一致：notional 是「有符号市值」，做多正、做空负。
+                    "notional": amt * mark,
+                    "markPrice": mark,
+                }
+            return {"symbol": symbol, "positionSide": position_side,
+                    "positionAmt": 0.0, "notional": 0.0, "markPrice": mark}
         for side in ("LONG", "SHORT"):
             amt = self.get_position_amt(symbol, side)
             if amt != 0:
-                mark = self._prices.get(symbol, 0.0)
                 return {
                     "symbol": symbol, "positionSide": side,
                     "positionAmt": amt,
-                    # 与真实币安一致：notional 是「有符号市值」，做多正、做空负。
-                    # （之前误用 abs() 恒为正，掩盖了「做空负 notional 被 notional>0 闸门
-                    #   误判无持仓」的致命 bug —— IDOL/VELVET 做空裸奔实锤。）
                     "notional": amt * mark,
                     "markPrice": mark,
                 }
@@ -211,8 +223,8 @@ class MockClient:
     def get_account(self):
         return self.exchange.get_account()
 
-    def get_position(self, symbol):
-        return self.exchange.get_position(symbol)
+    def get_position(self, symbol, position_side=None):
+        return self.exchange.get_position(symbol, position_side)
 
     def get_mark_price(self, symbol):
         return self.exchange.get_mark_price(symbol)
@@ -241,7 +253,7 @@ class MockBroker:
     def round_price(self, symbol, price, direction=""):
         return float(price)
 
-    def round_qty(self, symbol, qty):
+    def round_qty(self, symbol, qty, rounding="DOWN"):
         return float(qty)
 
     def get_symbol_info(self, symbol):

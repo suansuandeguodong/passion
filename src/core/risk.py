@@ -53,11 +53,15 @@ class RiskManager:
         """币数量 → USDT 名义额（用给定价格）。"""
         return float(qty) * float(price)
 
-    def notional_to_qty(self, symbol: str, notional: float, price: float) -> float:
-        """USDT 名义额 → 币数量（对齐 stepSize）。下单边界用它。"""
+    def notional_to_qty(self, symbol: str, notional: float, price: float, rounding: str = "DOWN") -> float:
+        """USDT 名义额 → 币数量（对齐 stepSize）。下单边界用它。
+
+        rounding: 取整方向，默认 DOWN。开仓应传 HALF_UP（BUG-2 根治：高价币 stepSize 粗，
+        DOWN 系统性少开 20%，HALF_UP 变对称误差，接受少量超开）；止盈/止损兜底保持 DOWN。
+        """
         if price <= 0:
             return 0.0
-        return self.broker.round_qty(symbol, notional / price)
+        return self.broker.round_qty(symbol, notional / price, rounding)
 
     def effective_leverage(self, symbol: str) -> int:
         """取 全局配置杠杆 与 该币最大杠杆 的较小值。"""

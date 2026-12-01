@@ -238,3 +238,69 @@ def test_signal_worker_skips_already_opened_bar_time():
     sw._judge_one("BTCUSDT", bars)
     assert sig_q.qsize() == 0, \
         "已开过仓的 bar_time 信号不应再 put 到 signal_queue（开仓后反复识别刷屏的根因）"
+
+
+# ── T12：开仓前重校验（BUG-4 根治）──
+def test_open_requery_when_data_store_signal_stale():
+    """排队信号被 exec 消费时，seq 是旧快照；若最新 K 线下 evaluate_entry 已返回 None
+    （摸段高/破段低失效），应放弃开仓，不做 tp_no_fill 空手（ENA/SUI/UNI 实锤）。"""
+    import sys
+    sys.path.insert(0, "tests")
+    from data_loader import load_csv, load_window
+    from src.core.data_store import DataStore
+    from src.core.startup import evaluate_entry
+
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    # 拿一个真实 LONG 信号窗口，构造 data_store 里的"最新 bars"已经摸段高 → evaluate_entry 返回 None
+    bars = load_window("AAVEUSDT", 945, 300)
+    sig0 = evaluate_entry("AAVEUSDT", bars, 3.0, 6)
+    assert sig0 is not None, "测试需要先拿到一个有效信号"
+
+    # 往后找一根让 evaluate_entry 返回 None（摸段高失效）的窗口
+    full = load_csv("AAVEUSDT")
+    idx = 945
+    stale_bars = None
+    for i in range(idx + 1, idx + 20):
+        ext = full[i - 300:i]
+        if evaluate_entry("AAVEUSDT", ext, 3.0, 6) is None:
+            stale_bars = ext
+            break
+    if stale_bars is None:
+        pytest.skip("数据里没找到摸段高失效窗口")
+
+    ds = DataStore(window_size=300)
+    ds.warmup("AAVEUSDT", stale_bars)
+    w.data_store = ds
+
+    # 仍用旧信号 sig0 去 _open，最新 bars 已失效 → 应放弃
+    res = w._open(sig0)
+    assert res is False, "最新 K 线下信号已失效，开仓应被放弃"
+    assert state.count() == 0, "不应建立持仓"
+
+
+def test_open_requery_passes_when_signal_still_valid():
+    """对照：最新 K 线下信号仍有效（evaluate_entry 返回信号），应正常开仓。"""
+    import sys
+    sys.path.insert(0, "tests")
+    from data_loader import load_window
+    from src.core.data_store import DataStore
+    from src.core.startup import evaluate_entry
+
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    bars = load_window("AAVEUSDT", 945, 300)
+    sig0 = evaluate_entry("AAVEUSDT", bars, 3.0, 6)
+    assert sig0 is not None
+
+    ds = DataStore(window_size=300)
+    ds.warmup("AAVEUSDT", bars)
+    w.data_store = ds
+
+    res = w._open(sig0)
+    assert res is True, "最新 K 线下信号仍有效，应正常开仓"
+    assert state.count() == 1, "应建立 1 个持仓"

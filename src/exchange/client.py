@@ -131,10 +131,22 @@ class BinanceFutures:
                 out.append(p)
         return out
 
-    def get_position(self, symbol: str) -> Optional[dict]:
+    def get_position(self, symbol: str, position_side: Optional[str] = None) -> Optional[dict]:
         for p in self.get_open_positions():
-            if p.get("symbol") == symbol:
+            if p.get("symbol") != symbol:
+                continue
+            if position_side is None:
                 return p
+            # 【根治串仓】双向持仓模式下，同一 symbol 的 LONG/SHORT 是两条独立持仓。
+            # 必须按 positionSide 精确匹配，否则做空对账会串读做多持仓的 notional/positionAmt，
+            # 导致止损数量挂错、止盈被误砍、止损崩缩（GRVT/MANTRA 双向实锤）。
+            if p.get("positionSide") == position_side:
+                return p
+        # 未指定 side 时：若只有单一持仓（非双向），第一条即可；这里兜底返回第一条匹配
+        if position_side is None:
+            for p in self.get_open_positions():
+                if p.get("symbol") == symbol:
+                    return p
         return None
 
     def get_open_orders(self, symbol: str = None) -> List[dict]:

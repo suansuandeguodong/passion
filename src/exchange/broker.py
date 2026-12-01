@@ -86,13 +86,20 @@ class Broker:
             (ROUND_UP if direction == "UP" else ROUND_DOWN))
         return float(q * tick)
 
-    def round_qty(self, symbol: str, qty: float) -> float:
-        """数量对齐 stepSize（向下取整，保证不超）。"""
+    def round_qty(self, symbol: str, qty: float, rounding: str = "DOWN") -> float:
+        """数量对齐 stepSize。
+
+        rounding: 取整方向
+          - "DOWN"（默认）：向下取整，保证不超 stepSize，用于止盈/止损（宁少勿多，避免 reduceOnly 超量）
+          - "HALF_UP"：四舍五入，用于开仓（BUG-2 根治：高价币 stepSize 粗，DOWN 会系统性少开 20%，
+            改 HALF_UP 把单边 -20% 变成对称 ±7%，仓位更贴近策略预期，接受少量超开）
+        """
         step = self.get_symbol_info(symbol).get("step_size")
         if step is None or step <= 0:
             return qty
         d = Decimal(str(qty))
-        q = (d / step).to_integral_value(rounding=ROUND_DOWN)
+        r = {"DOWN": ROUND_DOWN, "HALF_UP": ROUND_HALF_UP, "UP": ROUND_UP}.get(rounding, ROUND_DOWN)
+        q = (d / step).to_integral_value(rounding=r)
         return float(q * step)
 
     def get_max_market_qty(self, symbol: str) -> Optional[float]:

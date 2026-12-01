@@ -116,7 +116,8 @@ def main():
                              notifier=notifier,
                              action_queue=action_queue,
                              init_stop_atr=get_float("two_batch.init_stop_atr", 4.0),
-                             stop_event=stop_event)
+                             stop_event=stop_event,
+                             data_store=data_store)
 
     # 信号处理（Ctrl+C / SIGTERM）
     signal.signal(signal.SIGINT, _handle_sig)

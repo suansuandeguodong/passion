@@ -337,3 +337,57 @@ def test_tp_full_fill_zeros_remain_no_notional_drift():
     # 关键断言：第二批止盈全成交后，second_remain 应 ≈ 0（币数减法，无价差残留）
     assert abs(t.second_remain) < 1e-6, \
         f"第二批止盈全成交后 second_remain 应归零，实际 {t.second_remain}（价差残留 bug）"
+
+
+# ── R7：双向持仓串仓修复（BUG-1）──
+def test_get_position_matches_position_side():
+    """红灯：同一 symbol 的 LONG + SHORT 并存时，get_position 应按 positionSide 精确匹配，
+    不能永远返回第一条（LONG），否则 SHORT 对账串读 LONG 持仓（BUG-1 GRVT/MANTRA 实锤）。"""
+    ex = MockExchange()
+    # 直接造双向持仓：LONG 300 币（30U）、SHORT -100 币（10U）
+    ex.positions["BTCUSDT:LONG"] = 300.0
+    ex.positions["BTCUSDT:SHORT"] = -100.0
+    ex._prices["BTCUSDT"] = 100.0
+
+    # 精确匹配 positionSide
+    long_pos = ex.get_position("BTCUSDT", "LONG")
+    short_pos = ex.get_position("BTCUSDT", "SHORT")
+    assert long_pos is not None and long_pos["positionAmt"] == 300.0, "LONG 应读到自己的 300 币"
+    assert short_pos is not None and short_pos["positionAmt"] == -100.0, \
+        f"SHORT 应读到自己的 -100 币，而不是串读 LONG 的 300 币：{short_pos}"
+
+    # 未指定 side 时返回第一个非零方向（向后兼容）
+    any_pos = ex.get_position("BTCUSDT")
+    assert any_pos is not None and any_pos["positionSide"] in ("LONG", "SHORT")
+
+
+def test_reconcile_short_not_cross_reading_long():
+    """集成红灯：双向持仓下，SHORT 的对账不应被 LONG 持仓污染。
+
+    GRVT/MANTRA 实锤：SHORT 开仓后挂止损，因 get_position 串读 LONG 的持仓，
+    止损数量挂成 LONG 的持仓额（错 2 倍）。修复后 SHORT 对账应精确锁定 SHORT 自己的持仓。
+    """
+    ex = MockExchange()
+    # 预置反向 LONG 持仓（模拟历史残留），干扰 SHORT
+    ex.positions["BTCUSDT:LONG"] = 300.0
+    ex._prices["BTCUSDT"] = 100.0
+    ex.auto_fill_limit = True
+    w, ex, state, broker = make_worker(ex)
+
+    # 开 SHORT 第一批
+    sig = make_sig(direction="SHORT", entry=100.0, low1=101.0)
+    w._open(sig)
+    t = state.get("BTCUSDT", "SHORT")
+    assert t is not None, "SHORT 仓位应已建立"
+
+    # 让 SHORT 第一批成交（SELL 3 币 = 300U/100价），再对账
+    w._manage_positions()
+
+    # 关键：SHORT 的对账 pos_amt 应 = SHORT 自己的持仓（负值，做空），
+    # 而不是串读 LONG 的 +300 币（那会导致止损数量挂成 LONG 的持仓额）。
+    short_pos = broker.client.get_position("BTCUSDT", "SHORT")
+    assert short_pos["positionAmt"] < 0, \
+        f"SHORT 持仓应为负（做空），而不是串读 LONG 的正持仓：{short_pos}"
+    # 方向必须锁定 SHORT，不能返回 LONG 那条
+    assert short_pos["positionSide"] == "SHORT", \
+        f"get_position 应精确匹配 SHORT，实际返回 {short_pos['positionSide']}"

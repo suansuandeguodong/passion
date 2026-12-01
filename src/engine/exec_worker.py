@@ -17,7 +17,7 @@ import queue
 import threading
 import time
 import uuid
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import Optional
 
 from src.core.state import State, Trade
@@ -33,7 +33,8 @@ class ExecWorker(threading.Thread):
                  notifier: Notifier = None,
                  action_queue: queue.Queue = None,
                  init_stop_atr: float = 4.0,
-                 stop_event: threading.Event = None):
+                 stop_event: threading.Event = None,
+                 data_store=None):
         super().__init__(daemon=True)
         self.notifier = notifier
         self.signal_queue = signal_queue
@@ -46,6 +47,7 @@ class ExecWorker(threading.Thread):
         self.cancel_timeout_sec = cancel_timeout_sec
         self.init_stop_atr = init_stop_atr
         self.stop_event = stop_event or threading.Event()
+        self.data_store = data_store  # 最新 K 线缓存，用于开仓前重校验信号（BUG-4 根治）
         self.logger = setup_app_logger("exec")
         self._last_snapshot = None  # 状态快照，用于「变化才打印」
 
@@ -63,6 +65,30 @@ class ExecWorker(threading.Thread):
                              preconditions="is_bar_opened()=True（同 bar_time 已开过，跨平仓去重）",
                              params={"bar_time": bar_time}, note="跳过")
             return False
+        # 开仓前最后一次重校验（BUG-4 根治）：队列里的信号是 1~15 秒前的快照，
+        # 期间价格可能已摸段高/破段低导致信号失效，但 exec 仍会拿旧快照开仓、
+        # 挂 BUY @ entry 成交不了 → tp_no_fill/ghost 空手浪费名额。
+        # 用 data_store 最新 K 线重新 evaluate_entry，若已失效（返回 None）则放弃，
+        # 不再照单开仓。这就是「符合开仓逻辑才保留」在最后一程的落地。
+        if self.data_store is not None:
+            try:
+                from src.core.startup import evaluate_entry
+                bars = self.data_store.get_bars(symbol)
+                if bars and len(bars) >= 3:
+                    _sig = evaluate_entry(symbol, bars,
+                                          getattr(self.strategy, "disp_min", 3.0),
+                                          getattr(self.strategy, "pull_max", 6))
+                    if _sig is None:
+                        # 最新 K 线下信号已失效（摸段高/破段低/二次破位等），放弃，不占名额
+                        self.state.mark_bar_opened(symbol, direction, bar_time)
+                        LifecycleLog.log(symbol, direction, "", "PRE_OPEN_CHECK", "reject",
+                                         preconditions="开仓前重校验：最新 K 线 evaluate_entry 已返回 None（信号已失效）",
+                                         params={"bar_time": bar_time},
+                                         note="排队信号过时，开仓前放弃，避免 tp_no_fill/ghost 空手")
+                        return False
+            except Exception as e:
+                # 重校验失败不阻塞开仓（降级为「不校验」，保持原有行为）
+                self.logger.warning("  开仓前重校验异常 %s %s: %s" % (symbol, direction, e))
         pos_side = self.risk.position_side(direction)
         entry = self.broker.round_price(symbol, sig.entry_price)
         # USDT 名义额口径：批次大小 = 钱包余额 × 比例（单位 USDT）
@@ -75,7 +101,7 @@ class ExecWorker(threading.Thread):
         second_notional = self.risk.compute_notional(self.risk.second_batch)
         notional_total = first_notional + second_notional
         # 下单边界：币安要币数量，用 USDT ÷ 开仓价换算
-        first_qty = self.risk.notional_to_qty(symbol, first_notional, entry)
+        first_qty = self.risk.notional_to_qty(symbol, first_notional, entry, "HALF_UP")
         if first_qty <= 0:
             LifecycleLog.log(symbol, direction, "", "PRE_OPEN_CHECK", "reject",
                              preconditions="第一批币数量<=0（换算异常）",
@@ -182,7 +208,7 @@ class ExecWorker(threading.Thread):
         pos_side = self.risk.position_side(trade.direction)
         price = self.broker.round_price(symbol, trade.low1)
         # second_batch_qty 现在是 USDT 名义额；下单边界换算成币数量
-        qty = self.risk.notional_to_qty(symbol, trade.second_batch_qty, price)
+        qty = self.risk.notional_to_qty(symbol, trade.second_batch_qty, price, "HALF_UP")
         if qty <= 0:
             LifecycleLog.log(symbol, trade.direction, trade.trade_id, "SECOND_ORDER", "reject",
                              preconditions="第二批币数量<=0（换算异常）",
@@ -403,7 +429,7 @@ class ExecWorker(threading.Thread):
         #    币安 /fapi/v2/account 的 position 对象自带 notional 字段（= 市值），
         #    直接取它，绝不手工用 positionAmt×价格换算。notional 缺失时兜底用
         #    positionAmt × markPrice。
-        pos = self.broker.client.get_position(symbol)
+        pos = self.broker.client.get_position(symbol, direction)
         amt = 0.0
         pos_amt = 0.0
         if pos:
@@ -610,10 +636,17 @@ class ExecWorker(threading.Thread):
         # None 或 <=0 表示无限制（老旧 exchangeInfo 缺失时兜底不拆分）。
         max_qty = self.broker.get_max_market_qty(symbol)
 
-        # 当前标记价，用于 USDT ↔ 币数量 换算
+        # 当前标记价，用于 USDT ↔ 币数量 换算（仅作兜底，正常路径不依赖它）
         mark = self.broker.client.get_mark_price(symbol) or stop_price or trade.entry_price
-        # 总持仓 USDT → 币数量（下单/拆分都在币数量域完成）
-        total_qty = self.risk.notional_to_qty(symbol, amt_usdt, mark)
+        # 【根治残仓】止损单下单数量必须锚定交易所权威持仓币数 pos_amt，
+        # 而不是「USDT 名义额 ÷ mark 价」换算（notional_to_qty 向下取整到 stepSize，
+        # 与真实成交币数差 1 币 → 止损触发平仓留 1 币残仓，2026-12-01 ADA/YB/1000PEPE 实锤）。
+        # pos_amt 是本次 _reconcile 从 position.positionAmt 取到的精确持仓币数，
+        # 止损挂它就等于「挂满整个持仓」，触发时一次性平干净、不留残仓。
+        if pos_amt > 0:
+            total_qty = pos_amt
+        else:
+            total_qty = self.risk.notional_to_qty(symbol, amt_usdt, mark)
 
         # 目标拆分（币数量域，每笔 ≤ max_qty 且对齐 stepSize）
         target_splits = self._split_stop_qty(symbol, total_qty, max_qty)
@@ -682,24 +715,41 @@ class ExecWorker(threading.Thread):
                                      "ok_all": ok_all, "amt_usdt": amt_usdt})
 
     def _split_stop_qty(self, symbol, total_qty: float, max_qty) -> list:
-        """把总币数量 total_qty 拆成 ≤ max_qty 的若干笔，每笔 round_qty 对齐 stepSize。
+        """把总币数量 total_qty 拆成 ≤ max_qty 的若干笔，拆分后总和精确等于 total_qty（零误差）。
 
         None/inf 的 max_qty 或 total_qty<=max_qty 时不拆分。
+
+        【根治残仓】零误差拆分：以 stepSize 为原子单位做整数分配，最后一笔承接全部剩余，
+        保证 sum(parts) == total_qty，止损触发时一次性平完、不留残仓（旧版逐笔 round_qty
+        向下取整会累积丢币、总和小数 → 平仓残渣）。
         """
+        step = self.broker.get_symbol_info(symbol).get("step_size")
         total_qty = self.broker.round_qty(symbol, total_qty)
         if not max_qty or max_qty <= 0 or total_qty <= max_qty:
             return [total_qty]
+        if step is None or step <= 0:
+            return [total_qty]
+        # 全部转成 stepSize 的整数倍数（Decimal 精确，避免 float 累积误差）
+        step_d = Decimal(str(step))
+        total_units = int((Decimal(str(total_qty)) / step_d).to_integral_value(rounding=ROUND_DOWN))
+        if total_units <= 0:
+            return [total_qty]
+        # 单笔最大 step 数 = floor(max_qty / step)
+        max_units = int((Decimal(str(max_qty)) / step_d).to_integral_value(rounding=ROUND_DOWN))
+        if max_units <= 0:
+            max_units = total_units  # 兜底：max_qty 小于一个 step 时，单笔至少能放全部
         parts = []
-        remaining = total_qty
-        while remaining > 1e-9:
-            chunk = min(max_qty, remaining)
-            chunk = self.broker.round_qty(symbol, chunk)
-            if chunk <= 0:
+        remaining = total_units
+        while remaining > 0:
+            units = min(max_units, remaining)
+            if units <= 0:
                 break
-            parts.append(chunk)
-            remaining -= chunk
-        # round_qty 向下取整可能导致总和小幅 < total_qty，安全（止损宁少勿多）
-        return parts if parts else [total_qty]
+            parts.append(float(units) * float(step_d))
+            remaining -= units
+        # 确保总和精确等于 total_qty（整数分配后必等，这里是兜底断言）
+        if not parts:
+            return [total_qty]
+        return parts
 
     def _cancel_all_orders(self, trade: Trade):
         """撤销该 trade 的所有挂单（止损 algo 单 + 止盈限价单 + 开仓单），避免孤儿单。
@@ -796,7 +846,7 @@ class ExecWorker(threading.Thread):
         elif act.type == "CLOSE":
             # 用 positionAmt（币数量）作为平仓数量，避免 filled_qty 过时。
             # 这是「下单边界」，市价单要币数量。
-            pos = self.broker.client.get_position(symbol)
+            pos = self.broker.client.get_position(symbol, direction)
             total = abs(float(pos.get("positionAmt", 0))) if pos else 0.0
             # 先撤未成交的开仓限价单（第一批/第二批若还在等成交，摸段高意味着「吃段高/收复」
             # 的入场时机已错过，不该继续挂着占名额/占资金）。
@@ -857,7 +907,7 @@ class ExecWorker(threading.Thread):
             self._poll_fills(trade)
             # 1.5 查交易所真实持仓
             try:
-                pos = self.broker.client.get_position(trade.symbol)
+                pos = self.broker.client.get_position(trade.symbol, trade.direction)
             except Exception:
                 pos = None
             notional = float(pos.get("notional", 0) or 0) if pos else 0.0
