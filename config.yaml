@@ -28,14 +28,17 @@ strategy: "two_batch"                  # 策略名，对应 strategy/ 下模块
 two_batch:
   disp_min: 3.0                        # 段位移下限
   pull_max: 6                          # 回调根数上限
-  first_batch: 0.30                    # 第一批仓位比例
-  second_batch: 0.40                   # 第二批仓位比例
+  first_batch: 0.15                    # 第一批仓位比例
+  second_batch: 0.30                   # 第二批仓位比例
   stop1_buffer_atr: 0.5               # 止损① low1 下方缓冲(ATR)
   init_stop_atr: 4.0                  # 初始止损 = entry ∓ 4ATR
+  init_stop_r: 0.5                    # 初始止损 = entry ∓ 0.5×span（R 基线）
+  add_r: 0.25                         # 第二批挂单 = entry ∓ 0.25×span
+  reduce_stop_r: 0.3                  # 收复减仓后止损 = entry ∓ 0.3×span
 
 # ============ 交易规则 ============
 leverage: 10                           # 杠杆倍数（取 min(此值, 币种最大杠杆)）
-max_positions: 8                       # 最大同时持仓数（实盘）
+max_positions: 18                      # 最大同时持仓数（实盘）
 cancel_timeout_sec: 900                # 开仓限价单未成交撤单时间（秒）
 
 # ============ 休息时段 ============

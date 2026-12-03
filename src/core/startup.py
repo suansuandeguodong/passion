@@ -126,11 +126,12 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
                 break
         if _recover_idx is not None:
             # 关键修复（TRUMPUSDT 实锤）：recovered 信号表示「已破 low1 又收复 entry → 已减仓，
-            # 只剩 30% 底仓 + 止损 low1−0.5ATR」。但冷启动时若这个底仓在「收复之后」又跌破了
-            # 它自己的止损线（low1−0.5ATR），说明该底仓早就该在持仓中被打止损离场了。
-            # 冷启动若还按 recovered 重新接回，等于接一根已经断掉的线，是错的。
-            # 所以这里从「收复那根之后」扫到当前，若存在 low < low1−0.5ATR，放弃信号（返回 None）。
-            recovered_stop = low1 - 0.5 * a
+            # 只剩 30% 底仓 + 止损 entry−0.3×span（R 基线，替代旧 low1−0.5ATR）」。但冷启动时
+            # 若这个底仓在「收复之后」又跌破了它自己的止损线（entry−0.3×span），说明该底仓
+            # 早就该在持仓中被打止损离场了。冷启动若还按 recovered 重新接回，等于接一根已经
+            # 断掉的线，是错的。这里从「收复那根之后」扫到当前，若存在 low < entry−0.3×span，
+            # 放弃信号（返回 None）。注意此 R 值须与 strategy.reduce_stop_r(=0.3) 保持一致。
+            recovered_stop = entry - 0.3 * (H - L)
             for _k in range(_recover_idx + 1, n):
                 if bars[_k]["l"] < recovered_stop:
                     return None  # 收复后的底仓已跌破产止损线，放弃信号
@@ -197,10 +198,11 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
                 _recover_idx = _k
                 break
         if _recover_idx is not None:
-            # 做空镜像（TRUMPUSDT 同源修复）：收复后的底仓止损 = high1+0.5ATR（Signal 里
-            # 存进 low1 字段）。若收复之后又涨破该止损线（high > high1+0.5ATR），说明底仓
+            # 做空镜像（TRUMPUSDT 同源修复）：收复后的底仓止损 = entry+0.3×span（R 基线，替代
+            # 旧 high1+0.5ATR）。若收复之后又涨破该止损线（high > entry+0.3×span），说明底仓
             # 已在该线被打止损，冷启动不应按 recovered 重新接回，放弃信号。
-            recovered_stop = high1 + 0.5 * a
+            # 注意此 R 值须与 strategy.reduce_stop_r(=0.3) 保持一致。
+            recovered_stop = entry + 0.3 * (H - L)
             for _k in range(_recover_idx + 1, n):
                 if bars[_k]["h"] > recovered_stop:
                     return None  # 收复后的底仓已涨破止损线，放弃信号

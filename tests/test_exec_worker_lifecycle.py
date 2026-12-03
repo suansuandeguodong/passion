@@ -226,24 +226,9 @@ def test_add_second_batch_and_reduce():
     act_reduce = Action(type="REDUCE", qty_ratio=0.4, price=100.0)
     w._execute_action(t, act_reduce)
     assert t.second_reduced is True
-    # 止损上移到 low1 - 0.5*ATR = 98.5
-    assert abs(t.current_stop - (99.0 - 0.5 * 1.0)) < 1e-6, \
-        f"止损未上移到 low1-0.5ATR，current_stop={t.current_stop}"
-
-
-def test_low2_stop_set():
-    """第二拐头 → 止损上移 low2。"""
-    ex = MockExchange()
-    ex.auto_fill_limit = True
-    w, ex, state, broker, sig_q, act_q = make_worker(ex)
-
-    sig = make_sig()
-    run_open_only(w, sig)
-    t = state.get("BTCUSDT", "LONG")
-
-    act_set_stop = Action(type="SET_STOP", stop_price=96.5)
-    w._execute_action(t, act_set_stop)
-    assert abs(t.current_stop - 96.5) < 1e-6
+    # 止损上移到 entry - reduce_stop_r*span = 100 - 0.3*15 = 95.5
+    assert abs(t.current_stop - (100.0 - 0.3 * 15.0)) < 1e-6, \
+        f"止损未上移到 entry-0.3*span，current_stop={t.current_stop}"
 
 
 # ─────────────────────────────────────────────────────────
@@ -302,7 +287,7 @@ def test_reconcile_detects_exchange_position_zero():
 # 止损「只优不劣」回归：做多不因 low2 回退到更低价（DOGE 实锤）
 # ─────────────────────────────────────────────────────────
 def test_stop_never_moves_backward_on_long():
-    """做多：止损只上移，后续 SET_STOP(low2) 若低于当前止损高，不得回退。"""
+    """做多：收复减仓后止损上移到 entry-0.3*span；后续 SET_STOP 若出更低值，不得回退。"""
     ex = MockExchange()
     ex.auto_fill_limit = True
     w, ex, state, broker, sig_q, act_q = make_worker(ex)
@@ -312,18 +297,18 @@ def test_stop_never_moves_backward_on_long():
     t = state.get("BTCUSDT", "LONG")
     w._manage_positions()
 
-    # 收复 → 止损上移到 low1-0.5ATR = 98.5
+    # 收复 → 止损上移到 entry - 0.3*span = 100 - 0.3*15 = 95.5
     w._execute_action(t, Action(type="REDUCE", qty_ratio=0.4, price=100.0))
-    assert abs(t.current_stop - 98.5) < 1e-6
+    assert abs(t.current_stop - 95.5) < 1e-6
 
-    # 之后若又结算 low2=97.5（比 98.5 低）→ 做多止损不得回退
-    w._execute_action(t, Action(type="SET_STOP", stop_price=97.5))
-    assert abs(t.current_stop - 98.5) < 1e-6, \
-        f"做多止损被 low2(97.5) 错误回退到 {t.current_stop}"
+    # 之后若又收到更低止损价（如 94.0）→ 做多止损不得回退（只优不劣保护仍保留）
+    w._execute_action(t, Action(type="SET_STOP", stop_price=94.0))
+    assert abs(t.current_stop - 95.5) < 1e-6, \
+        f"做多止损被 94.0 错误回退到 {t.current_stop}"
 
 
 def test_stop_never_moves_backward_on_short():
-    """做空：止损只下移，后续 SET_STOP(high2) 若高于当前止损低，不得回退。"""
+    """做空：收复减仓后止损下移到 entry+0.3*span；后续 SET_STOP 若出更高值，不得回退。"""
     ex = MockExchange()
     ex.auto_fill_limit = True
     w, ex, state, broker, sig_q, act_q = make_worker(ex)
@@ -333,11 +318,11 @@ def test_stop_never_moves_backward_on_short():
     t = state.get("BTCUSDT", "SHORT")
     w._manage_positions()
 
-    # 收复 → 止损下移到 high1+0.5ATR = 101.5
+    # 收复 → 止损下移到 entry + 0.3*span = 100 + 0.3*15 = 104.5
     w._execute_action(t, Action(type="REDUCE", qty_ratio=0.4, price=100.0))
-    assert abs(t.current_stop - 101.5) < 1e-6
+    assert abs(t.current_stop - 104.5) < 1e-6
 
-    # 之后若又结算 high2=102.5（比 101.5 高）→ 做空止损不得回退
-    w._execute_action(t, Action(type="SET_STOP", stop_price=102.5))
-    assert abs(t.current_stop - 101.5) < 1e-6, \
-        f"做空止损被 high2(102.5) 错误回退到 {t.current_stop}"
+    # 之后若又收到更高止损价（如 106.0）→ 做空止损不得回退（只优不劣保护仍保留）
+    w._execute_action(t, Action(type="SET_STOP", stop_price=106.0))
+    assert abs(t.current_stop - 104.5) < 1e-6, \
+        f"做空止损被 106.0 错误回退到 {t.current_stop}"

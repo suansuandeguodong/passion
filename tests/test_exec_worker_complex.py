@@ -82,8 +82,8 @@ def test_short_direction_mirror_full_lifecycle():
     t = state.get("BTCUSDT", "SHORT")
     w._manage_positions()  # 成交 + 挂止损
 
-    # 止损价 = entry + 4ATR（做空抬高）
-    expected_stop = 100.0 + 4.0 * 1.0
+    # 止损价 = entry + init_stop_r*span（做空抬高）= 100 + 0.5*20 = 110
+    expected_stop = 100.0 + 0.5 * 20.0
     assert abs(t.current_stop - expected_stop) < 1e-6, \
         f"做空止损价错误 {t.current_stop}"
 
@@ -92,12 +92,11 @@ def test_short_direction_mirror_full_lifecycle():
     w._execute_action(t, act_add)
     assert t.second_added is True
 
-    # 收复（做空 close<entry → reduce + 止损上移到 low1 上方 0.5ATR）
-    # 做空 low1 实际是 high1（涨破点），止损放在 high1 上方给反弹留缓冲
+    # 收复（做空 close<entry → reduce + 止损上移到 entry 上方 0.3*span）
     act_reduce = Action(type="REDUCE", qty_ratio=0.4, price=100.0)
     w._execute_action(t, act_reduce)
     assert t.second_reduced is True
-    assert abs(t.current_stop - (101.0 + 0.5 * 1.0)) < 1e-6
+    assert abs(t.current_stop - (100.0 + 0.3 * 20.0)) < 1e-6
 
 
 # ─────────────────────────────────────────────────────────
@@ -264,12 +263,12 @@ def test_reduce_still_raises_stop_when_second_reduced_already_set():
     # 模拟 on_bar_position 已把 second_reduced 置 True（on_bar 先置、exec 后执行的真实时序）
     t.second_reduced = True
 
-    # exec 收到 REDUCE → 即便 second_reduced 已 True，也必须把止损上移到 low1−0.5ATR
+    # exec 收到 REDUCE → 即便 second_reduced 已 True，也必须把止损上移到 entry−0.3*span
     w._execute_action(t, Action(type="REDUCE", qty_ratio=0.4, price=100.0))
 
-    expected_new_stop = 99.0 - 0.5 * 1.0  # low1 − 0.5ATR
+    expected_new_stop = 100.0 - 0.3 * 15.0  # entry − reduce_stop_r*span = 100−0.3*15=95.5
     assert abs(t.current_stop - expected_new_stop) < 1e-6, \
-        f"收复后止损应上移到 low1−0.5ATR={expected_new_stop}，实际 {t.current_stop}"
+        f"收复后止损应上移到 entry-0.3*span={expected_new_stop}，实际 {t.current_stop}"
     assert t.current_stop != initial_stop, "止损没有从上移前的 initial_stop 变化"
     assert t.second_reduced is True
 
@@ -378,8 +377,8 @@ def test_short_position_places_stop_and_tp():
     # 必须挂上止损单（stop_order_ids 非空）和止盈单（tp_order_id 非空）。
     assert t.stop_order_ids, "做空持仓未挂止损单（负 notional 被拦截，裸奔）"
     assert t.tp_order_id is not None, "做空持仓未挂第一批止盈单"
-    # 做空止盈价 = seg_low（90.0），止损价 = entry + 4ATR = 104
-    assert abs(t.current_stop - 104.0) < 1e-6, \
+    # 做空止盈价 = seg_low（90.0），止损价 = entry + init_stop_r*span = 100+0.5*20=110
+    assert abs(t.current_stop - 110.0) < 1e-6, \
         f"做空止损价错误 {t.current_stop}"
 
 
@@ -554,9 +553,9 @@ def test_recovered_signal_uses_low1_half_atr_stop():
     w._open(sig)
     t = state.get("BTCUSDT", "LONG")
 
-    # 初始止损应 = low1 - 0.5ATR = 99 - 0.5 = 98.5，而非 entry - 4ATR = 96
-    assert abs(t.current_stop - 98.5) < 1e-6, \
-        f"已收复信号初始止损应=low1-0.5ATR=98.5，实际 {t.current_stop}（错用 entry-4ATR）"
+    # 初始止损应 = entry - reduce_stop_r*span = 100 - 0.3*15 = 95.5（R 基线，替代 low1-0.5ATR）
+    assert abs(t.current_stop - 95.5) < 1e-6, \
+        f"已收复信号初始止损应=entry-0.3*span=95.5，实际 {t.current_stop}"
 
 
 # ─────────────────────────────────────────────────────────
@@ -582,6 +581,31 @@ def test_second_batch_not_timeout_canceled():
     # 关键断言：第二批挂单仍在（不被超时撤单）
     assert t.entry2_order_id is not None, "第二批挂单不应被超时撤单（应等价格回落）"
     assert t.entry2_order_id in ex.orders, "第二批订单应仍在交易所订单簿"
+
+
+def test_first_batch_not_timeout_canceled():
+    """第一批不 900 秒超时撤单（与第二批统一，改为信号驱动撤单）。
+
+    实盘 1000PEPE SHORT：挂 SELL @ entry(=0.003656) 做空，15 分钟价格未回到 entry，
+    第一批被 first_timeout 超时撤单 → ghost_cleanup 空手释放名额，错过本应持有的做空仓位。
+    修复：第一批挂 @ entry 也是「等价格回到 entry 成交」的限价单，只要信号未失效就不该
+    按时间撤单，撤单由信号状态（摸段高/破段低 → CLOSE 分支）决定。
+    """
+    ex = MockExchange()
+    ex.auto_fill_limit = False  # 第一批不成交，挂单保持 NEW
+    w, ex, state, broker, sig_q, act_q = make_worker(ex, cancel_timeout_sec=0)  # 极端：立即超时
+
+    sig = make_sig()
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+    assert t.entry_order_id is not None, "第一批应挂出"
+
+    # 即使 cancel_timeout_sec=0（远超任何超时），第一批挂单也不应被撤
+    w._poll_fills(t)
+
+    # 关键断言：第一批挂单仍在（不被超时撤单，应等信号驱动撤单）
+    assert t.entry_order_id is not None, "第一批挂单不应被超时撤单（应等 entry 成交或信号失效）"
+    assert t.entry_order_id in ex.orders, "第一批订单应仍在交易所订单簿"
 
 
 # ─────────────────────────────────────────────────────────
@@ -652,3 +676,63 @@ def test_cancel_second_when_unfilled_and_recovered():
     # 关键断言：第二批挂单被撤、字段复位，之后可重新挂第二批
     assert t.entry2_order_id is None, "第二批挂单应被撤"
     assert t.second_added is False, "second_added 应复位（之后跌破 low1 可重挂）"
+
+
+# ─────────────────────────────────────────────────────────
+# 止损价失效检查：止损触发后残仓，current_stop 已被现价越过 → 市价平残仓（BEAMX 实锤）
+# 场景：做空，止损 BUY @ current_stop=0.003298（low2），但价格涨到 0.00331，
+#       止损单已触发平掉大部分，残仓 re挂止损时 current_stop 已低于现价 → -2021 拒绝 → 裸奔。
+# 修复：_reconcile 在挂止损前检查 current_stop 是否已越过现价，是则市价平掉残仓。
+# ─────────────────────────────────────────────────────────
+def test_residual_after_stop_market_close_when_stop_expired():
+    ex = MockExchange()
+    ex.auto_fill_limit = True  # 第一批立即成交
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    # 做空：entry=100 low1=101，止损价应 > 现价
+    sig = make_sig(direction="SHORT", entry=100.0, low1=101.0,
+                   seg_high=110.0, seg_low=95.0)
+    w._open(sig)
+    t = state.get("BTCUSDT", "SHORT")
+    w._manage_positions()  # 第一批成交 + 挂止损
+
+    # 构造「止损已失效」场景：做空持仓仍在，但 current_stop 已被现价越过
+    # 做空止损价应 > 现价；失效 = 现价 >= current_stop
+    # 设置现价（mark price）涨过止损价
+    stop = t.current_stop
+    assert stop is not None
+    ex._prices["BTCUSDT"] = stop + 1.0  # 现价 = 止损价 + 1，已涨破止损
+
+    # 下一步 _reconcile 应检测到止损失效，市价平掉残仓而非重挂止损
+    t.current_stop = stop  # 保持原止损价
+    w._reconcile(t)
+
+    # 关键断言：残仓已被市价平掉，止损单未被重挂为无效价
+    assert t.stop_order_id is None or not t.stop_order_ids, \
+        "止损价已失效，不应重挂无效止损单"
+    # 持仓应被市价平掉（notional 归零）
+    pos = ex.get_position("BTCUSDT", "SHORT")
+    assert abs(pos["positionAmt"]) < 1e-9, "残仓应被市价平掉"
+
+
+def test_residual_after_stop_not_close_when_stop_valid_long():
+    """对照：做多，止损价未失效（现价 > 止损价），不应误杀，正常重挂止损。"""
+    ex = MockExchange()
+    ex.auto_fill_limit = True
+    w, ex, state, broker, sig_q, act_q = make_worker(ex)
+
+    sig = make_sig(direction="LONG", entry=100.0, low1=99.0)
+    w._open(sig)
+    t = state.get("BTCUSDT", "LONG")
+    w._manage_positions()
+
+    # 现价仍在止损价上方（做多止损价下方触发，现价 > 止损价 = 未失效）
+    stop = t.current_stop
+    ex._prices["BTCUSDT"] = stop + 5.0  # 现价高于止损价，止损未失效
+
+    before_stop_ids = list(t.stop_order_ids)
+    w._reconcile(t)
+
+    # 关键断言：持仓仍在，未被误平
+    pos = ex.get_position("BTCUSDT", "LONG")
+    assert abs(pos["positionAmt"]) > 0, "止损价未失效，不应误平持仓"

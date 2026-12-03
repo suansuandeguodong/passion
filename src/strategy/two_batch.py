@@ -31,13 +31,18 @@ from src.strategy.indicators import find_fast_legs, EMA_PERIOD, ATR_PERIOD
 class TwoBatchStrategy(Strategy):
     def __init__(self, disp_min: float = 3.0, pull_max: int = 6,
                  first_batch: float = 0.30, second_batch: float = 0.40,
-                 stop1_buffer_atr: float = 0.5, init_stop_atr: float = 4.0):
+                 stop1_buffer_atr: float = 0.5, init_stop_atr: float = 4.0,
+                 init_stop_r: float = 0.5, add_r: float = 0.25, reduce_stop_r: float = 0.3):
         self.disp_min = disp_min
         self.pull_max = pull_max
         self.first_batch = first_batch
         self.second_batch = second_batch
         self.stop1_buffer_atr = stop1_buffer_atr
-        self.init_stop_atr = init_stop_atr
+        self.init_stop_atr = init_stop_atr  # 兼容保留，R 方案下不再使用
+        # R 基线止损/加仓参数（相对 entry，单位=段空间 seg_high-seg_low）
+        self.init_stop_r = init_stop_r        # 初始止损 entry - init_stop_r*span
+        self.add_r = add_r                    # 第二批挂单 entry - add_r*span
+        self.reduce_stop_r = reduce_stop_r    # 收复减仓后止损 entry - reduce_stop_r*span
 
     # ── 拐头检测 ──
     @staticmethod
@@ -134,19 +139,6 @@ class TwoBatchStrategy(Strategy):
                 trade.low2_running = None
                 return actions
 
-            # 3. 等拐头态：跟踪运行最低点，出现第二个拐头 → 结算 low2
-            if trade.low2_waiting and trade.low2 is None:
-                if trade.low2_running is None:
-                    trade.low2_running = trade.low1
-                if low < trade.low2_running:
-                    trade.low2_running = low
-                n = len(ema)
-                if n >= 3 and self._ema_turn_up_at(ema, n - 1):
-                    trade.low2 = trade.low2_running
-                    trade.low2_waiting = False
-                    actions.append(Action(type="SET_STOP", stop_price=trade.low2))
-                    return actions
-
             # 4. 已加第二批已成交未减：收复 entry → 减第二批（止损上移由 exec 处理）
             if trade.second_added and not trade.second_reduced and high >= trade.entry_price:
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
@@ -180,18 +172,6 @@ class TwoBatchStrategy(Strategy):
                 trade.low2_waiting = False
                 trade.low2_running = None
                 return actions
-            # 3. 等拐头态：出现第二个拐头（由涨转跌）→ 结算 high2
-            if trade.low2_waiting and trade.low2 is None:
-                if trade.low2_running is None:
-                    trade.low2_running = trade.low1
-                if high > trade.low2_running:
-                    trade.low2_running = high
-                n = len(ema)
-                if n >= 3 and self._ema_turn_down_at(ema, n - 1):
-                    trade.low2 = trade.low2_running
-                    trade.low2_waiting = False
-                    actions.append(Action(type="SET_STOP", stop_price=trade.low2))
-                    return actions
             # 4. 已加第二批已成交未减：收复 entry（close<entry）→ 减第二批
             if trade.second_added and not trade.second_reduced and low <= trade.entry_price:
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,

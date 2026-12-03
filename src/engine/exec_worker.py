@@ -109,21 +109,22 @@ class ExecWorker(threading.Thread):
             return False
 
         atr = getattr(sig, "atr", 0.0) or 0.0
-        # 初始止损价：
-        #   - 普通第一批：entry ∓ 4ATR
-        #   - 冷启动「已收复 entry」：low1 ∓ 0.5ATR（已减仓底仓形态，止损应紧贴 low1，
-        #     而非宽 4ATR —— 这是「收复减仓」后的正确止损位，与 REDUCE 动作一致）。
+        # 段空间 span = seg_high - seg_low（R 基线的归一化单位）。段高<段低理论不存在，
+        # 但冷启动/异常数据下 seg_low 可能 > seg_high，取 abs 保底；再与 atr 取 max 防止 span=0。
+        span = abs(getattr(sig, "seg_high", entry) - getattr(sig, "seg_low", entry))
+        span = span if span > 0 else atr
+        span = max(span, atr)
+        # 初始止损价（R 基线，相对 entry，单位=span）：
+        #   - 普通第一批：entry ∓ init_stop_r*span（R=-0.5）
+        #   - 冷启动「已收复 entry」：entry ∓ reduce_stop_r*span（R=-0.3，与 REDUCE 后一致）
+        init_stop_r = getattr(self.strategy, "init_stop_r", 0.5)
+        reduce_stop_r = getattr(self.strategy, "reduce_stop_r", 0.3)
         recovered = getattr(sig, "recovered", False)
-        if recovered:
-            if direction == "LONG":
-                stop_price = self.broker.round_price(symbol, sig.low1 - 0.5 * atr, "DOWN")
-            else:
-                stop_price = self.broker.round_price(symbol, sig.low1 + 0.5 * atr, "UP")
+        stop_r = reduce_stop_r if recovered else init_stop_r
+        if direction == "LONG":
+            stop_price = self.broker.round_price(symbol, entry - stop_r * span, "DOWN")
         else:
-            if direction == "LONG":
-                stop_price = self.broker.round_price(symbol, entry - self.init_stop_atr * atr, "DOWN")
-            else:
-                stop_price = self.broker.round_price(symbol, entry + self.init_stop_atr * atr, "UP")
+            stop_price = self.broker.round_price(symbol, entry + stop_r * span, "UP")
 
         # 方案B：开仓前判断止损价是否已被当前标记价穿过，穿过则信号失效，放弃开仓，避免裸仓。
         mark = self.broker.client.get_mark_price(symbol)
@@ -206,7 +207,13 @@ class ExecWorker(threading.Thread):
             return
         symbol = trade.symbol
         pos_side = self.risk.position_side(trade.direction)
-        price = self.broker.round_price(symbol, trade.low1)
+        # 第二批挂单价：R 基线（相对 entry，单位=段空间 span），不再是固定 low1。
+        add_r = getattr(self.strategy, "add_r", 0.25)
+        span = abs(trade.seg_high - trade.seg_low) or trade.atr or 1.0
+        if trade.direction == "LONG":
+            price = self.broker.round_price(symbol, trade.entry_price - add_r * span, "DOWN")
+        else:
+            price = self.broker.round_price(symbol, trade.entry_price + add_r * span, "UP")
         # second_batch_qty 现在是 USDT 名义额；下单边界换算成币数量
         qty = self.risk.notional_to_qty(symbol, trade.second_batch_qty, price, "HALF_UP")
         if qty <= 0:
@@ -289,18 +296,14 @@ class ExecWorker(threading.Thread):
                 # 后者因止盈价≠开仓价会虚高/虚低，做空时 reduceOnly 超量触发 STP 过期）。
                 if executed > 0:
                     trade.first_filled_coins = executed
-                if status in ("NEW", "PARTIALLY_FILLED"):
-                    if time.time() - trade.open_time > self.cancel_timeout_sec:
-                        self.broker.cancel_order(trade.symbol, trade.entry_order_id)
-                        TradeLog.log("CANCEL", trade.symbol, trade.trade_id,
-                                     trade.direction, reason="first_timeout")
-                        LifecycleLog.log(trade.symbol, trade.direction, trade.trade_id,
-                                         "FIRST_ORDER", "timeout_cancel",
-                                         preconditions="第一批限价单超时未成交，撤单",
-                                         params={"status": status,
-                                                 "elapsed": time.time() - trade.open_time,
-                                                 "timeout": self.cancel_timeout_sec},
-                                         order={"orderId": trade.entry_order_id})
+                # 第一批不再用 900 秒超时撤单（与第二批统一，见下），改为信号驱动：
+                # 第一批挂 @ entry 是「等价格回到 entry 成交」的限价单，只要信号未失效
+                # （没摸段高/没破段低），就该继续挂着等成交，而不是 900 秒一到就撤。
+                # 撤单由信号状态决定：「摸段高/破段低」由 CLOSE 分支撤未成交开仓单；
+                # 「收复 entry」走 REDUCE 等其它命运。此前残留 first_timeout 超时撤单，
+                # 会错误撤掉「还在等 entry 成交」的第一批（1000PEPE SHORT 做空单 15 分钟
+                # 价格未回 entry 即被撤、空手释放名额，错过了本应持有的做空仓位）。
+
         # 第二批开仓单
         if trade.entry2_order_id is not None and trade.second_filled_qty < trade.second_batch_qty:
             r = self.broker.query_order(trade.symbol, trade.entry2_order_id)
@@ -391,11 +394,12 @@ class ExecWorker(threading.Thread):
     def _get_current_stop(self, trade: Trade) -> float:
         if trade.current_stop is not None:
             return trade.current_stop
-        # 兜底：若未设置，用初始 entry∓4ATR
-        atr = trade.atr if trade.atr and trade.atr > 0 else 1.0
+        # 兜底：若未设置 current_stop，用初始 entry∓init_stop_r*span（R 基线，替代 4ATR）
+        init_stop_r = getattr(self.strategy, "init_stop_r", 0.5)
+        span = abs(trade.seg_high - trade.seg_low) or trade.atr or 1.0
         if trade.direction == "LONG":
-            return self.broker.round_price(trade.symbol, trade.entry_price - self.init_stop_atr * atr, "DOWN")
-        return self.broker.round_price(trade.symbol, trade.entry_price + self.init_stop_atr * atr, "UP")
+            return self.broker.round_price(trade.symbol, trade.entry_price - init_stop_r * span, "DOWN")
+        return self.broker.round_price(trade.symbol, trade.entry_price + init_stop_r * span, "UP")
 
     # ── 精确平仓盈亏（userTrades realizedPnl）──
     def _compute_realized_pnl(self, trade: Trade):
@@ -458,6 +462,16 @@ class ExecWorker(threading.Thread):
                 self.broker.cancel_order(symbol, trade.tp_order_id)
             if trade.tp2_order_id is not None:
                 self.broker.cancel_order(symbol, trade.tp2_order_id)
+            # 撤开仓限价单（第一批/第二批若还在挂，说明未成交；持仓归零时应一并撤掉，
+            # 否则成孤儿单残留）。APT/SAHARA 实锤：做空第一批止盈 @ seg_low 成交 → 持仓归零，
+            # 但第二批开仓限价单 @ low1 一直没成交、没被撤，残留到人工撤单。
+            for oid in (trade.entry_order_id, trade.entry2_order_id):
+                if oid is None:
+                    continue
+                try:
+                    self.broker.cancel_order(symbol, oid)
+                except Exception:
+                    pass
             # 平仓：用 userTrades 的 realizedPnl 算精确盈亏
             pnl = self._compute_realized_pnl(trade)
             trade.state = "CLOSED"
@@ -562,6 +576,45 @@ class ExecWorker(threading.Thread):
 
         # 6. 维护合并止损单（名义额 = 持仓 notional，价 = current_stop）。
         #    持仓量超该币 MARKET_LOT_SIZE.maxQty 时，单笔止损单挂不上 → 拆成多笔。
+        # 6.0 止损价失效检查（BEAMX 实锤）：止损单触发平仓后，若仍有残仓（pos_amt>0），
+        #    但 current_stop 已被现价越过（做空 stop<=mark 或 做多 stop>=mark），说明「止损逻辑
+        #    已触发过，残仓是止损没覆盖到的部分」。此时重挂一个已失效的止损单会被币安
+        #    -2021 "Order would immediately trigger" 拒绝（BEAMX 2340 币裸奔实锤），
+        #    正确做法是立即市价平掉残仓（止损方向已错，不该继续持有），而非重挂止损单。
+        mark_now = self.broker.client.get_mark_price(symbol) or trade.entry_price
+        stop_expired = False
+        if trade.current_stop is not None and pos_amt > 0 and mark_now > 0:
+            if direction == "LONG" and mark_now <= trade.current_stop:
+                # 做多止损价 = 止损价下方触发（跌破），现价已 <= 止损价 → 止损应已触发
+                stop_expired = True
+            elif direction == "SHORT" and mark_now >= trade.current_stop:
+                # 做空止损价 = 止损价上方触发（涨破），现价已 >= 止损价 → 止损应已触发
+                stop_expired = True
+        if stop_expired:
+            # 残仓止损已失效：先撤掉仍存活的所有旧单（止损/止盈），再市价平掉残仓，
+            # 避免旧止损单被 -2021 拒绝重挂失败、或旧止盈单残留成孤儿单。
+            for sid in list(trade.stop_order_ids):
+                self.broker.cancel_algo_order(symbol, sid)
+            trade.stop_order_ids = []
+            trade.stop_order_id = None
+            if trade.tp_order_id is not None:
+                self.broker.cancel_order(symbol, trade.tp_order_id)
+                trade.tp_order_id = None
+            if trade.tp2_order_id is not None:
+                self.broker.cancel_order(symbol, trade.tp2_order_id)
+                trade.tp2_order_id = None
+            # 立即市价平掉残仓，避免裸奔
+            r = self.broker.place_market_order(symbol, exit_side, pos_amt, pos_side)
+            if r and "orderId" in r:
+                TradeLog.log("CLOSE", symbol, trade.trade_id, direction,
+                             reason="residual_after_stop")
+                LifecycleLog.log(symbol, direction, trade.trade_id, "CLOSED", "residual_after_stop",
+                                 preconditions="止损价已被现价越过，残仓立即市价平仓（避免裸奔/重挂无效止损 -2021）",
+                                 params={"current_stop": trade.current_stop, "mark": mark_now,
+                                         "pos_amt": pos_amt, "direction": direction},
+                                 note="BEAMX 实锤：止损触发后残仓 2340 币，重挂止损被 -2021 拒绝 → 改市价平残仓")
+            return  # 残仓已市价平掉，本周期不再挂止损/止盈，等下周期对账确认
+
         self._maintain_stop_orders(trade, amt, pos_amt)
 
         # 7. 维护两个止盈单。
@@ -804,10 +857,13 @@ class ExecWorker(threading.Thread):
             #   导致收复后第一批底仓止损停留 entry−4ATR，DOGE 实锤复现。）
             second_reduced_before = trade.second_reduced
             trade.second_reduced = True
+            # 收复减仓后止损：R 基线 entry ∓ reduce_stop_r*span（R=-0.3），不再是 low1∓0.5ATR。
+            reduce_stop_r = getattr(self.strategy, "reduce_stop_r", 0.3)
+            span = abs(trade.seg_high - trade.seg_low) or trade.atr or 1.0
             if direction == "LONG":
-                new_stop = trade.low1 - 0.5 * trade.atr
+                new_stop = trade.entry_price - reduce_stop_r * span
             else:
-                new_stop = trade.low1 + 0.5 * trade.atr
+                new_stop = trade.entry_price + reduce_stop_r * span
             # 止损「只优不劣」：做多只上移、做空只下移，绝不因后续动作回退。
             old = trade.current_stop
             new_stop = self.broker.round_price(symbol, new_stop, "DOWN" if direction == "LONG" else "UP")

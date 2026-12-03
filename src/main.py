@@ -74,6 +74,9 @@ def main():
         second_batch=get_float("two_batch.second_batch", 0.40),
         stop1_buffer_atr=get_float("two_batch.stop1_buffer_atr", 0.5),
         init_stop_atr=get_float("two_batch.init_stop_atr", 4.0),
+        init_stop_r=get_float("two_batch.init_stop_r", 0.5),
+        add_r=get_float("two_batch.add_r", 0.25),
+        reduce_stop_r=get_float("two_batch.reduce_stop_r", 0.3),
     )
 
     # 风控 + 状态
