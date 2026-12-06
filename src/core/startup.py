@@ -65,7 +65,7 @@ def _find_first_break_turn(ema, bars, ft, end, up, level):
         i = t
 
 
-def evaluate_entry(symbol, bars, disp_min, pull_max=6):
+def evaluate_entry(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30):
     if len(bars) < EMA_PERIOD + 2:
         return None
     ema = calc_ema([b["c"] for b in bars], EMA_PERIOD)
@@ -79,6 +79,9 @@ def evaluate_entry(symbol, bars, disp_min, pull_max=6):
         return None
     H = max(bars[k]["h"] for k in range(si, ei + 1))
     L = min(bars[k]["l"] for k in range(si, ei + 1))
+    # 段振幅过滤：段空间比例 (H-L)/L 超过 30% 则过滤，不做该信号（做多/做空统一口径）
+    if L > 0 and (H - L) / L > max_amplitude_pct:
+        return None
     a = atr[ei] or atr[si] or 1
     if direction == "LONG":
         return _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n)
@@ -227,6 +230,6 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
                   force_seventy=True)
 
 
-def judge_startup(symbol, bars, disp_min, pull_max=6):
-    sig = evaluate_entry(symbol, bars, disp_min, pull_max)
+def judge_startup(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30):
+    sig = evaluate_entry(symbol, bars, disp_min, pull_max, max_amplitude_pct=max_amplitude_pct)
     return [sig] if sig is not None else []

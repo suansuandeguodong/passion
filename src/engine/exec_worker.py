@@ -34,7 +34,9 @@ class ExecWorker(threading.Thread):
                  action_queue: queue.Queue = None,
                  init_stop_atr: float = 4.0,
                  stop_event: threading.Event = None,
-                 data_store=None):
+                 data_store=None,
+                 fuse_threshold: int = 13,
+                 fuse_duration_sec: float = 3600.0):
         super().__init__(daemon=True)
         self.notifier = notifier
         self.signal_queue = signal_queue
@@ -48,12 +50,20 @@ class ExecWorker(threading.Thread):
         self.init_stop_atr = init_stop_atr
         self.stop_event = stop_event or threading.Event()
         self.data_store = data_store  # 最新 K 线缓存，用于开仓前重校验信号（BUG-4 根治）
+        self.fuse_threshold = fuse_threshold
+        self.fuse_duration_sec = fuse_duration_sec
+
         self.logger = setup_app_logger("exec")
         self._last_snapshot = None  # 状态快照，用于「变化才打印」
 
     # ── 开仓（第一批 30%）──
     def _open(self, sig) -> bool:
         symbol, direction = sig.symbol, sig.direction
+        # 方向熔断闸门：该方向仍在熔断期（同 bar 同方向 ≥13 触发）则不开新仓
+        if self._is_direction_fused(direction):
+            LifecycleLog.log(symbol, direction, "", "PRE_OPEN_CHECK", "reject",
+                             preconditions="方向熔断期内", note="同方向已熔断，不开新仓")
+            return False
         if self.state.has(symbol, direction):
             LifecycleLog.log(symbol, direction, "", "PRE_OPEN_CHECK", "reject",
                              preconditions="state.has()=True（已有同向持仓）", note="跳过，不重复开仓")
@@ -169,12 +179,15 @@ class ExecWorker(threading.Thread):
             entry_price=entry, low1=sig.low1,
             seg_high=sig.seg_high, seg_low=sig.seg_low,
             seg_disp=sig.seg_disp, pull=sig.pull, atr=atr,
+            bar_time=bar_time,
             qty_total=notional_total, first_batch_qty=first_notional,
             second_batch_qty=second_notional,
             entry_order_id=r["orderId"], state="PENDING",
         )
         trade.current_stop = stop_price
         self.state.add(trade)
+        # 同 bar 同方向计数：达到阈值 13 触发方向熔断 + 统一处置
+        self._count_and_fuse(bar_time, direction)
         # 记录该根 bar_time 已开仓（跨平仓去重）
         self.state.mark_bar_opened(symbol, direction, getattr(sig, "bar_time", None))
         TradeLog.log("OPEN", symbol, trade.trade_id, direction,
@@ -826,6 +839,78 @@ class ExecWorker(threading.Thread):
                     pass
 
     # ── 执行策略动作（ADD/REDUCE/SET_STOP/CLOSE）──
+    # —— 同 bar 同方向 ≥13 熔断（范围 A：严格同 bar_time）——
+    def _is_direction_fused(self, direction: str) -> bool:
+        """该方向是否仍在熔断期（到期自动解除）。"""
+        until = self.state.direction_fuse_until.get(direction)
+        if until is None:
+            return False
+        if time.time() >= until:
+            self.state.direction_fuse_until.pop(direction, None)
+            return False
+        return True
+
+    def _count_and_fuse(self, bar_time, direction: str):
+        """开仓成功后计数；达到阈值 13 触发方向熔断 + 统一处置。"""
+        if bar_time is None:
+            return
+        key = (bar_time, direction)
+        cnt = self.state.bar_dir_count.get(key, 0) + 1
+        self.state.bar_dir_count[key] = cnt
+        if cnt >= self.fuse_threshold:
+            self._fuse_direction(direction, bar_time)
+
+    def _fuse_direction(self, direction: str, bar_time):
+        """熔断处置：同 bar_time + 同方向的已成交市价平仓、未成交撤单。
+        熔断起点 = 这根 bar 收盘时间（bar_time + 300000ms），持续 1 小时。
+        """
+        bar_close_ms = bar_time + 300000  # 5m bar 收盘
+        fuse_start = bar_close_ms / 1000.0
+        self.state.direction_fuse_until[direction] = fuse_start + self.fuse_duration_sec
+        self.logger.info("  [熔断] %s 方向同 bar ≥13 信号，熔断到 %s，统一平仓/撤单"
+                         % (direction, time.strftime("%H:%M:%S", time.localtime(fuse_start + 3600))))
+        ppos = self.risk.position_side(direction)
+        exit_side = self.risk.side_for_exit(direction)
+        for (sym, d), t in list(self.state.trades.items()):
+            if d != direction:
+                continue
+            if getattr(t, "bar_time", None) != bar_time:
+                continue
+            # 判断「已成交」用交易所真实持仓 positionAmt，而非本地 filled_qty
+            # （filled_qty 靠 _poll_fills 异步更新，熔断触发当下可能仍为 0，但订单已成交）。
+            try:
+                pos = self.broker.client.get_position(sym, d) if self.broker.client else None
+                pos_amt = float(pos.get("positionAmt", 0.0)) if pos else 0.0
+            except Exception:
+                pos_amt = 0.0
+            if abs(pos_amt) > 0:
+                total = abs(pos_amt)
+                r = self.broker.place_market_order(sym, exit_side, total, ppos)
+                if r:
+                    for sid in list(t.stop_order_ids):
+                        try:
+                            self.broker.cancel_algo_order(sym, sid)
+                        except Exception:
+                            pass
+                    t.stop_order_ids = []
+                    t.stop_order_id = None
+                    if t.tp_order_id is not None:
+                        self.broker.cancel_order(sym, t.tp_order_id)
+                    if t.tp2_order_id is not None:
+                        self.broker.cancel_order(sym, t.tp2_order_id)
+                t.state = "CLOSED"
+                t.close_time = time.time()
+                t.close_reason = "fuse_bar"
+                self.state.remove(sym, d)
+                TradeLog.log("CLOSE", sym, t.trade_id, d, reason="fuse_bar")
+            else:
+                self._cancel_all_orders(t)
+                t.state = "CLOSED"
+                t.close_time = time.time()
+                t.close_reason = "fuse_bar_cancel"
+                self.state.remove(sym, d)
+                TradeLog.log("CLOSE", sym, t.trade_id, d, reason="fuse_bar_cancel")
+
     def _execute_action(self, trade: Trade, act):
         symbol, direction = trade.symbol, trade.direction
         pos_side = self.risk.position_side(direction)

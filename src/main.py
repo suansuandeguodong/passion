@@ -77,6 +77,7 @@ def main():
         init_stop_r=get_float("two_batch.init_stop_r", 0.5),
         add_r=get_float("two_batch.add_r", 0.25),
         reduce_stop_r=get_float("two_batch.reduce_stop_r", 0.3),
+        max_amplitude_pct=get_float("two_batch.amplitude_max_pct", 0.30),
     )
 
     # 风控 + 状态
@@ -120,7 +121,9 @@ def main():
                              action_queue=action_queue,
                              init_stop_atr=get_float("two_batch.init_stop_atr", 4.0),
                              stop_event=stop_event,
-                             data_store=data_store)
+                             data_store=data_store,
+                             fuse_threshold=get_int("two_batch.fuse_threshold", 13),
+                             fuse_duration_sec=get_float("two_batch.fuse_duration_sec", 3600.0))
 
     # 信号处理（Ctrl+C / SIGTERM）
     signal.signal(signal.SIGINT, _handle_sig)
@@ -157,7 +160,8 @@ def main():
             if not bars:
                 continue
             sigs = judge_startup(sym, bars, get_float("two_batch.disp_min", 3.0),
-                                  get_int("two_batch.pull_max", 6))
+                                  get_int("two_batch.pull_max", 6),
+                                  max_amplitude_pct=get_float("two_batch.amplitude_max_pct", 0.30))
             for sig in sigs:
                 LifecycleLog.log(sig.symbol, sig.direction, "", "SIGNAL", "cold_start",
                                  preconditions="冷启动 judge_startup 识别出补进场信号",

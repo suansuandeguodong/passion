@@ -28,6 +28,7 @@ class Trade:
     seg_disp: float                   # 段位移
     pull: int                         # 回调根数
     atr: float                        # 入场时 ATR（用于 ±4ATR/±0.5ATR 止损）
+    bar_time: Optional[int] = None   # 该仓来自哪根 5m bar（用于同 bar 熔断定位）
 
     # 下单状态 —— 注意：以下 *_qty / *_remain 字段的数值口统一为「USDT 名义额」。
     # （单位统一 USDT：只有 broker 下单/查单的 quantity 字段才换回币数量，内部不存币数量。）
@@ -80,6 +81,10 @@ class State:
     """持仓账本。key = (symbol, positionSide)。"""
     def __init__(self):
         self.trades: Dict[Tuple[str, str], Trade] = {}
+        # 同 bar 同方向计数： (bar_time, direction) -> 已开仓信号数；bar_time 每 5 分钟天然清零
+        self.bar_dir_count: Dict[Tuple[int, str], int] = {}
+        # 方向熔断截止时间：direction -> epoch 秒；到期自动解除
+        self.direction_fuse_until: Dict[str, float] = {}
         # 去重水位：已开仓过的 (symbol, direction) -> set(bar_time)，跨平仓存续
         self.opened_bars: Dict[Tuple[str, str], set] = {}
 

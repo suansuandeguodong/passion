@@ -35,10 +35,13 @@ two_batch:
   init_stop_r: 0.5                    # 初始止损 = entry ∓ 0.5×span（R 基线）
   add_r: 0.25                         # 第二批挂单 = entry ∓ 0.25×span
   reduce_stop_r: 0.3                  # 收复减仓后止损 = entry ∓ 0.3×span
+  amplitude_max_pct: 0.30             # 段振幅过滤阈值：(H-L)/L 超过则过滤信号
+  fuse_threshold: 13                  # 同 bar 同方向信号数达到该值触发熔断
+  fuse_duration_sec: 3600             # 熔断时长（秒），从触发 bar 收盘起算
 
 # ============ 交易规则 ============
 leverage: 10                           # 杠杆倍数（取 min(此值, 币种最大杠杆)）
-max_positions: 18                      # 最大同时持仓数（实盘）
+max_positions: 25                      # 最大同时持仓数（实盘）
 cancel_timeout_sec: 900                # 开仓限价单未成交撤单时间（秒）
 
 # ============ 休息时段 ============

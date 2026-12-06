@@ -32,7 +32,8 @@ class TwoBatchStrategy(Strategy):
     def __init__(self, disp_min: float = 3.0, pull_max: int = 6,
                  first_batch: float = 0.30, second_batch: float = 0.40,
                  stop1_buffer_atr: float = 0.5, init_stop_atr: float = 4.0,
-                 init_stop_r: float = 0.5, add_r: float = 0.25, reduce_stop_r: float = 0.3):
+                 init_stop_r: float = 0.5, add_r: float = 0.25, reduce_stop_r: float = 0.3,
+                 max_amplitude_pct: float = 0.30):
         self.disp_min = disp_min
         self.pull_max = pull_max
         self.first_batch = first_batch
@@ -43,6 +44,7 @@ class TwoBatchStrategy(Strategy):
         self.init_stop_r = init_stop_r        # 初始止损 entry - init_stop_r*span
         self.add_r = add_r                    # 第二批挂单 entry - add_r*span
         self.reduce_stop_r = reduce_stop_r    # 收复减仓后止损 entry - reduce_stop_r*span
+        self.max_amplitude_pct = max_amplitude_pct   # 段振幅过滤阈值（(H-L)/L 超过则过滤）
 
     # ── 拐头检测 ──
     @staticmethod
@@ -95,7 +97,8 @@ class TwoBatchStrategy(Strategy):
         # 复用统一状态机（与冷启动 judge_startup 同源），保证冷启动与运行中信号一致。
         # ema/atr 参数不再使用（evaluate_entry 内部自行计算），保留签名兼容。
         from src.core.startup import evaluate_entry
-        return evaluate_entry(symbol, bars, self.disp_min, self.pull_max)
+        return evaluate_entry(symbol, bars, self.disp_min, self.pull_max,
+                               max_amplitude_pct=self.max_amplitude_pct)
 
     # ── 成交回调 ──
     def on_fill(self, trade, fill_qty: float, avg_price: float):
