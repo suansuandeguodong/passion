@@ -1085,17 +1085,37 @@ class ExecWorker(threading.Thread):
             # 若开仓单仍在交易所活跃（NEW/PARTIALLY_FILLED），说明还在等成交，跳过清理。
             if zero_fill:
                 pending_entry = False
+                unknown_order = False
                 for oid in (trade.entry_order_id, trade.entry2_order_id):
                     if oid is None:
                         continue
                     r = self.broker.query_order(trade.symbol, oid)
-                    if r and "__order_gone__" not in r:
-                        st = r.get("status", "")
-                        if st in ("NEW", "PARTIALLY_FILLED"):
-                            pending_entry = True
-                            break
-                if pending_entry:
-                    # 开仓单仍活跃，正常等待成交，不是 ghost
+                    if not r:
+                        # query_order 返回空{}（网络重试失败/限流），订单状态未知。
+                        # 不能默认「订单已消失」去清理，否则刚成交、帐户未同步的新仓会被误杀。
+                        unknown_order = True
+                        continue
+                    if "__order_gone__" in r:
+                        continue
+                    st = r.get("status", "")
+                    if st in ("NEW", "PARTIALLY_FILLED"):
+                        pending_entry = True
+                        break
+                if pending_entry or unknown_order:
+                    # 开仓单仍活跃，或状态未知，都不是 ghost
+                    continue
+                # 兑底（根治终态一致性延迟）：
+                # 订单已消失且无持仓，但可能是「刚成交、account positions 还没同步」。
+                # 清理前再查 userTrades：若近期有成交痕迹，说明已成交而非没成交，不清理，等下一轮帐户同步。
+                try:
+                    start_ms = int(trade.open_time * 1000) - 60 * 1000
+                    recent = self.broker.get_user_trades(trade.symbol, limit=50, start_time=start_ms)
+                    if recent:
+                        continue
+                except Exception:
+                    pass
+                # 刚挂单短时间内（3 分钟）不清理，留给最终一致性缓冲。
+                if time.time() - trade.open_time < 180:
                     continue
             if zero_fill:
                 # 确保挂出的孤儿单也已撤（止损/止盈/开仓单）

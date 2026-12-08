@@ -11,6 +11,7 @@ ExecWorker 复杂场景测试：信号并发涌入、状态联动、对账脱轨
 """
 import queue
 import threading
+import time
 
 import pytest
 
@@ -293,6 +294,12 @@ def test_ghost_position_cleanup_releases_slot():
     for sym in ("BTCUSDT", "ETHUSDT"):
         t = state.get(sym, "LONG")
         ex.cancel_order(sym, t.entry_order_id)
+
+    # 关键：ghost 清理有「3 分钟刚挂单缓冲期」，刚开的仓不该被误杀。
+    # 这里把 open_time 拨到 4 分钟前，模拟「已经挂了很久、确定超时」的真 ghost。
+    for sym in ("BTCUSDT", "ETHUSDT"):
+        t = state.get(sym, "LONG")
+        t.open_time = time.time() - 240.0
 
     # 跑一次持仓管理：应识别「零成交 + 无持仓」并清理 ghost，释放名额
     w._manage_positions()
@@ -736,3 +743,27 @@ def test_residual_after_stop_not_close_when_stop_valid_long():
     # 关键断言：持仓仍在，未被误平
     pos = ex.get_position("BTCUSDT", "LONG")
     assert abs(pos["positionAmt"]) > 0, "止损价未失效，不应误平持仓"
+
+
+def test_recently_filled_not_cleaned_despite_account_lag():
+    """根因修复回归：刚成交但 account 未同步（最终一致性延迟），不应被 ghost 误杀。
+
+    实盘铁证：BTWUSDT/AZTECUSDT 限价单一挂上就成交，成交后 4~5 秒 account positions
+    还没同步，_manage_positions 若不保护，会误判 notional=0 + 订单消失 → ghost 误杀 → 裸奔。
+    这里模拟：订单已撤（消失）、account 无持仓、userTrades 也空（最终一致性窗口内全空），
+    但订单刚挂上（<3 分钟缓冲期），应被缓冲保护，不被清理。
+    """
+    ex = MockExchange()
+    ex.auto_fill_limit = False
+    w, ex, state, broker, sig_q, act_q = make_worker(ex, max_positions=5)
+
+    sig = make_sig(symbol="BTWUSDT", bar_time=1000)
+    assert w._open(sig) is True
+    t = state.get("BTWUSDT", "LONG")
+    ex.cancel_order("BTWUSDT", t.entry_order_id)  # 订单消失（模拟刚成交后从活跃簿消失）
+    # 注意：不塞 userTrades，模拟「成交后 userTrades 也没同步」的最终一致性窗口
+
+    w._manage_positions()
+
+    # 关键断言：刚挂单（<3 分钟缓冲期），即使订单消失+无持仓+无成交痕迹，也不清理
+    assert state.count() == 1,         f"刚挂单的仓位在最终一致性窗口内不应被 ghost 误杀，state.count()={state.count()}"
