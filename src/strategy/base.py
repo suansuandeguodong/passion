@@ -18,7 +18,7 @@ class Signal:
     """一个开仓信号。"""
     symbol: str
     direction: str            # "LONG" / "SHORT"
-    entry_price: float        # 建议入场价（第一拐头收盘价）
+    entry_price: float        # 建议入场价（第一拐头收盘价，已做 move_r 平移）
     low1: float               # 第一个低点（e..ft 最低）
     seg_high: float           # 段高 H（止盈目标）
     seg_low: float            # 段低 L
@@ -29,6 +29,7 @@ class Signal:
     force_seventy: bool = False  # 冷启动时已破 low1，直接进 70%（30%+40%）
     recovered: bool = False   # 冷启动时已破 low1 且之后已收复 entry → 按已减仓处理，
                               # 只开 30% 底仓，初始止损 = low1∓0.5ATR（非 entry∓4ATR）
+    raw_entry: Optional[float] = None  # 原始第一拐头收盘价（未平移），止损以它为准
 
 
 @dataclass

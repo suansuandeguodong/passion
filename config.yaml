@@ -36,8 +36,13 @@ two_batch:
   add_r: 0.25                         # 第二批挂单 = entry ∓ 0.25×span
   reduce_stop_r: 0.3                  # 收复减仓后止损 = entry ∓ 0.3×span
   amplitude_max_pct: 0.30             # 段振幅过滤阈值：(H-L)/L 超过则过滤信号
-  fuse_threshold: 13                  # 同 bar 同方向信号数达到该值触发熔断
-  fuse_duration_sec: 3600             # 熔断时长（秒），从触发 bar 收盘起算
+  move_r: 0.05                        # 开仓/止盈平移（单位=span）：做多下移、做空上移；只平移开仓+止盈价，压缩第二批盈利空间
+  # 第二批三笔子批次（各 10%，共 30%）：相对原始 entry 的 R 偏移（做多负=下移、做空镜像取正）
+  second_r: [-0.20, -0.25, -0.30]     # 三笔开仓 R 偏移（对应开仓价 raw_entry + r*span）
+  second_tp_r: [0.0, -0.05, -0.10]    # 三笔止盈 R 偏移（对应止盈价 raw_entry + tp_r*span）
+  stop_cluster_count: 5               # 同 bar（不分方向）合约数 > 该值才进入止损簇监控
+  stop_cluster_stops: 4               # 同 bar 内累计 >= 该值个止损 → 触发全局熔断 + 全平
+  global_fuse_sec: 14400              # 全局熔断时长（秒）= 4 小时，所有币种/方向都不开新仓
 
 # ============ 交易规则 ============
 leverage: 10                           # 杠杆倍数（取 min(此值, 币种最大杠杆)）

@@ -316,27 +316,30 @@ def test_tp_full_fill_zeros_remain_no_notional_drift():
     t = state.get("BTCUSDT", "LONG")
     w._manage_positions()  # 第一批成交 + 挂 TP
 
-    # 手动加第二批并成交
+    # 手动加第二批三笔并成交
     w._open_second(t)
-    assert t.entry2_order_id is not None
-    ex._fill_order(t.entry2_order_id, t.second_batch_qty / t.low1)  # 第二批按 low1 换算币数成交
+    assert len(t.second_legs) == 3, "第二批应拆成三笔子批次"
+    for leg in t.second_legs:
+        assert leg.entry_order_id is not None, "三笔子批次都应挂出开仓单"
+        ex._fill_order(leg.entry_order_id, leg.notional / leg.price)
     w._poll_fills(t)
 
-    # 两批实际成交币数都应 > 0
+    # 两批实际成交币数都应 > 0（三笔聚合到 second_filled_coins）
     assert t.first_filled_coins > 0 and t.second_filled_coins > 0, \
         f"两批都应成交，first={t.first_filled_coins}, second={t.second_filled_coins}"
 
-    # 第二次对账挂 TP2，然后让 TP2 全成交
+    # 第二次对账挂三笔各自止盈单，然后让三笔止盈全成交
     w._reconcile(t)
-    tp2_id = t.tp2_order_id
-    assert tp2_id is not None, "第二批止盈单应已挂出"
-    ex._fill_order(tp2_id, t.second_filled_coins)  # TP2 完全成交 = 第二批全部币数
+    tp_leg_ids = [leg.tp_order_id for leg in t.second_legs]
+    assert all(tp_id is not None for tp_id in tp_leg_ids), "三笔子批次止盈单应已挂出"
+    for leg in t.second_legs:
+        ex._fill_order(leg.tp_order_id, leg.filled_coins)  # 各笔止盈完全成交 = 各笔全部币数
 
     w._reconcile(t)
 
-    # 关键断言：第二批止盈全成交后，second_remain 应 ≈ 0（币数减法，无价差残留）
+    # 关键断言：三笔止盈全成交后，second_remain 应 ≈ 0（币数减法，无价差残留）
     assert abs(t.second_remain) < 1e-6, \
-        f"第二批止盈全成交后 second_remain 应归零，实际 {t.second_remain}（价差残留 bug）"
+        f"第二批(三笔)止盈全成交后 second_remain 应归零，实际 {t.second_remain}（价差残留 bug）"
 
 
 # ── R7：双向持仓串仓修复（BUG-1）──

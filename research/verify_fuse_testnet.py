@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-VERIFY · 熔断逻辑真实 testnet 验证。
+VERIFY · 止损簇熔断逻辑真实 testnet 验证。
 
-目的：用币安测试网（真实 API，模拟资金）验证「同 bar 同方向 ≥13 熔断」的
-      真实下单/撤单/市价平仓链路，补充 MockExchange 之外的真实验证。
+目的：用币安测试网（真实 API，模拟资金）验证「同 bar 不分方向合约数 > stop_cluster_count
+      且累计 >= stop_cluster_stops 个止损 → 全局全平 + 4 小时全停」的真实下单/撤单/市价平仓
+      链路，补充 MockExchange 之外的真实验证。
 
 用法：
   python research/verify_fuse_testnet.py
@@ -27,7 +28,7 @@ from src.exchange.client import BinanceFutures
 from src.exchange import market
 from src.exchange.broker import Broker
 from src.core.risk import RiskManager
-from src.core.state import State
+from src.core.state import State, Trade
 from src.engine.exec_worker import ExecWorker
 from src.strategy.two_batch import TwoBatchStrategy
 from src.strategy.base import Signal
@@ -61,8 +62,9 @@ def main():
                    max_positions=100, notifier=None, action_queue=act_q,
                    init_stop_atr=4.0, stop_event=threading.Event(),
                    data_store=None,
-                   fuse_threshold=get_int("two_batch.fuse_threshold", 13),
-                   fuse_duration_sec=get_float("two_batch.fuse_duration_sec", 3600.0))
+                   stop_cluster_count=get_int("two_batch.stop_cluster_count", 5),
+                   stop_cluster_stops=get_int("two_batch.stop_cluster_stops", 4),
+                   global_fuse_sec=get_float("two_batch.global_fuse_sec", 14400.0))
 
     # 选一个主流币（testnet 流动性相对好）
     symbol = "BTCUSDT"
@@ -70,34 +72,46 @@ def main():
     mark = client.get_mark_price(symbol)
     print(f"\n=== 币种 {symbol} 标记价 = {mark} ===")
 
-    # 构造 13 个同 bar 同方向 LONG 信号，bar_time 用当前 5m bar 对齐
+    # 同 bar 开 6 个合约（分方向，验证「不分方向」归组），bar_time 用当前 5m bar 对齐
     now_ms = client._server_timestamp()
     bar_time = (now_ms // 300000) * 300000
-    direction = "LONG"
     entry = mark  # 开仓价 = 当前标记价附近（真实限价单大概率成交）
 
-    print(f"=== 灌入 13 个同 bar({bar_time}) 同方向({direction}) 信号 ===")
-    for i in range(13):
+    print(f"=== 灌入 6 个同 bar({bar_time}) 分方向信号 ===")
+    opened = []
+    for i in range(6):
+        direction = "LONG" if i % 2 == 0 else "SHORT"
         sig = Signal(
             symbol=symbol, direction=direction, entry_price=entry,
             low1=entry * 0.98, seg_high=entry * 1.10, seg_low=entry * 0.90,
             seg_disp=4.0, pull=2, bar_time=bar_time, atr=entry * 0.01,
         )
-        # 用略不同的 entry，避免 13 个完全同价限价单互相干扰（实际 bar_time 相同是关键）
+        # 用略不同的 entry，避免多个完全同价限价单互相干扰（实际 bar_time 相同是关键）
         sig.entry_price = entry * (1 + 0.0001 * i)
         ok = w._open(sig)
-        print(f"  信号{i:2d} _open -> {ok}  (symbol={symbol})")
+        print(f"  信号{i:2d} {direction} _open -> {ok}")
+        if ok and state.get(symbol, direction) is not None:
+            opened.append(state.get(symbol, direction))
 
-    print("\n=== 熔断状态 ===")
-    print("  direction_fuse_until:", state.direction_fuse_until)
-    print("  bar_dir_count:", state.bar_dir_count)
-    print("  state.trades 残留:", [ (s,d) for (s,d) in state.trades ])
+    print("\n=== 开仓后状态 ===")
+    print("  bar_trade_count:", state.bar_trade_count)
+    print("  state.trades 残留:", [(s, d) for (s, d) in state.trades])
 
-    # 验证闸门：熔断后同方向再开应拒绝
-    sig_extra = Signal(symbol=symbol, direction=direction, entry_price=entry,
+    # 验证全局熔断：手动触发前 4 个止损（用本地 state 里记录的 trade，模拟止损平仓）
+    print("\n=== 逐个触发止损，第 4 个应触发全局熔断 ===")
+    for j, t in enumerate(opened[:4]):
+        w._on_stop_close(t)
+        print(f"  第{j+1} 个止损 -> bar_stop_count={state.bar_stop_count}, global_fuse_until={state.global_fuse_until}")
+
+    print("\n=== 触发后熔断状态 ===")
+    print("  global_fuse_until:", state.global_fuse_until)
+    print("  state.trades 残留:", [(s, d) for (s, d) in state.trades])
+
+    # 验证闸门：熔断后任何方向新开都应拒绝
+    sig_extra = Signal(symbol=symbol, direction="LONG", entry_price=entry,
                        low1=entry*0.98, seg_high=entry*1.10, seg_low=entry*0.90,
                        seg_disp=4.0, pull=2, bar_time=bar_time + 300000, atr=entry*0.01)
-    print("\n=== 熔断后同方向再开仓（应被拒 False）===")
+    print("\n=== 熔断后新开仓（应被拒 False）===")
     print("  _open(新 bar) ->", w._open(sig_extra))
 
     # 清理：平掉所有残余仓位 + 撤所有挂单

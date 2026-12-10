@@ -15,13 +15,34 @@ import time
 
 
 @dataclass
+class SecondLeg:
+    """第二批的一个子批次。第二批 30% 拆成 3 个各 10% 的独立子批次，
+    每个子批次有自己的开仓价、止盈价、成交/止盈单，互不干扰。
+
+    r / tp_r 是「相对原始 entry（raw_entry）」的 R 偏移（单位=段空间 span）。
+    做多：r=-0.20/-0.25/-0.30、tp_r=0/-0.05/-0.10；做空镜像取正。
+    """
+    r: float                          # 开仓 R 偏移（做多负、做空正）
+    tp_r: float                        # 止盈 R 偏移
+    price: float = 0.0                 # 开仓挂单价（raw_entry + r*span）
+    tp_price: float = 0.0              # 止盈价（raw_entry + tp_r*span）
+    notional: float = 0.0              # 目标名义额（各 10%）
+    entry_order_id: Optional[int] = None   # 本子批次开仓限价单
+    filled_qty: float = 0.0            # 已成交 USDT 名义额
+    filled_coins: float = 0.0          # 已成交币数量（止盈单锚定它）
+    tp_order_id: Optional[int] = None  # 本子批次止盈限价单
+    reduced: bool = False              # 是否已止盈离场/撤单（防重复处理）
+    stop_triggered: bool = False       # 本子批次是否已观察到止损触发
+
+
+@dataclass
 class Trade:
     symbol: str
     direction: str                    # "LONG" / "SHORT"
     trade_id: str                     # 本地交易标识，落盘关联用
 
     # 信号核心价（与研究口径一致）
-    entry_price: float                # 第一次拐头收盘价（批次加仓的基准）
+    entry_price: float                # 第一次拐头收盘价（批次加仓的基准，已做 move_r 平移）
     low1: float                       # 第一个低点（做空为 high1，涨破点）
     seg_high: float                   # 段高 H（做多止盈目标）
     seg_low: float                    # 段低 L（做空止盈目标）
@@ -29,6 +50,7 @@ class Trade:
     pull: int                         # 回调根数
     atr: float                        # 入场时 ATR（用于 ±4ATR/±0.5ATR 止损）
     bar_time: Optional[int] = None   # 该仓来自哪根 5m bar（用于同 bar 熔断定位）
+    raw_entry: Optional[float] = None  # 原始拐头收盘价（未平移，未做 move_r），止损以它为准
 
     # 下单状态 —— 注意：以下 *_qty / *_remain 字段的数值口统一为「USDT 名义额」。
     # （单位统一 USDT：只有 broker 下单/查单的 quantity 字段才换回币数量，内部不存币数量。）
@@ -41,6 +63,7 @@ class Trade:
     second_filled_coins: float = 0.0  # 第二批实际成交币数量
     second_added: bool = False        # 是否已下第二批单
     second_reduced: bool = False      # 第二批是否已减掉（收复后）
+    second_legs: List[SecondLeg] = field(default_factory=list)  # 第二批的三个子批次
 
     # 订单 ID
     entry_order_id: Optional[int] = None   # 第一批开仓单
@@ -70,6 +93,10 @@ class Trade:
     low2_running: Optional[float] = None   # 等拐头期间跟踪的运行最低点
     low2_waiting: bool = False             # 是否已跌破 low1、进入等拐头态
 
+    # 是否已观察到止损单被触发（algoStatus=TRIGGERED）。这是「止损平仓」的权威判据，
+    # 不依赖 realizedPnl（后者可能因 userTrades 延迟/缺失而漏判，见 _reconcile 止损识别）。
+    stop_triggered: bool = False
+
     # 状态
     state: str = "PENDING"            # PENDING / FILLED / CLOSED
     open_time: float = field(default_factory=time.time)
@@ -81,10 +108,12 @@ class State:
     """持仓账本。key = (symbol, positionSide)。"""
     def __init__(self):
         self.trades: Dict[Tuple[str, str], Trade] = {}
-        # 同 bar 同方向计数： (bar_time, direction) -> 已开仓信号数；bar_time 每 5 分钟天然清零
-        self.bar_dir_count: Dict[Tuple[int, str], int] = {}
-        # 方向熔断截止时间：direction -> epoch 秒；到期自动解除
-        self.direction_fuse_until: Dict[str, float] = {}
+        # 同 bar 合约计数（不分方向）： bar_time -> 已开仓信号数；bar_time 每 5 分钟天然清零
+        self.bar_trade_count: Dict[int, int] = {}
+        # 同 bar 止损计数（不分方向）： bar_time -> 该 bar 内累计被止损平仓的贸易数
+        self.bar_stop_count: Dict[int, int] = {}
+        # 全局熔断截止时间：epoch 秒；到期自动解除（所有币种、所有方向都不开新仓）
+        self.global_fuse_until: Optional[float] = None
         # 去重水位：已开仓过的 (symbol, direction) -> set(bar_time)，跨平仓存续
         self.opened_bars: Dict[Tuple[str, str], set] = {}
 
@@ -105,6 +134,20 @@ class State:
         if bar_time is None:
             return False
         return bar_time in self.opened_bars.get((symbol, direction), set())
+
+    def prune_bar_counts(self, anchor_bar_time: int, keep: int = 100):
+        """清理过期的 bar 计数（bar_trade_count / bar_stop_count）。
+
+        止损簇熔断只关心「同一根 bar 短时间内的成批止损」，bar 开仓后其止损通常在
+        几分钟~几小时内发生。只保留距离 anchor_bar_time 最近 `keep` 根 5m bar 的计数，
+        更早的（已结束且不可能再凑够止损簇的）bar 计数清除，防止长时间运行内存无限增长。
+        """
+        if anchor_bar_time is None:
+            return
+        cutoff = anchor_bar_time - keep * 300000  # 5m bar 间隔
+        for d in (self.bar_trade_count, self.bar_stop_count):
+            for k in [k for k in d if k < cutoff]:
+                d.pop(k, None)
 
     def key(self, symbol: str, direction: str) -> Tuple[str, str]:
         return (symbol, direction)

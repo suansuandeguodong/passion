@@ -33,7 +33,8 @@ class TwoBatchStrategy(Strategy):
                  first_batch: float = 0.30, second_batch: float = 0.40,
                  stop1_buffer_atr: float = 0.5, init_stop_atr: float = 4.0,
                  init_stop_r: float = 0.5, add_r: float = 0.25, reduce_stop_r: float = 0.3,
-                 max_amplitude_pct: float = 0.30):
+                 max_amplitude_pct: float = 0.30, move_r: float = 0.05,
+                 second_r: list = None, second_tp_r: list = None):
         self.disp_min = disp_min
         self.pull_max = pull_max
         self.first_batch = first_batch
@@ -45,6 +46,10 @@ class TwoBatchStrategy(Strategy):
         self.add_r = add_r                    # 第二批挂单 entry - add_r*span
         self.reduce_stop_r = reduce_stop_r    # 收复减仓后止损 entry - reduce_stop_r*span
         self.max_amplitude_pct = max_amplitude_pct   # 段振幅过滤阈值（(H-L)/L 超过则过滤）
+        self.move_r = move_r                  # 开仓/止盈平移（做多下移、做空上移，单位=span）
+        # 第二批三笔子批次 R 偏移（相对原始 entry，做多负=下移；做空镜像取正）
+        self.second_r = second_r if second_r is not None else [-0.20, -0.25, -0.30]
+        self.second_tp_r = second_tp_r if second_tp_r is not None else [0.0, -0.05, -0.10]
 
     # ── 拐头检测 ──
     @staticmethod
@@ -98,7 +103,8 @@ class TwoBatchStrategy(Strategy):
         # ema/atr 参数不再使用（evaluate_entry 内部自行计算），保留签名兼容。
         from src.core.startup import evaluate_entry
         return evaluate_entry(symbol, bars, self.disp_min, self.pull_max,
-                               max_amplitude_pct=self.max_amplitude_pct)
+                               max_amplitude_pct=self.max_amplitude_pct,
+                               move_r=self.move_r)
 
     # ── 成交回调 ──
     def on_fill(self, trade, fill_qty: float, avg_price: float):
@@ -134,18 +140,19 @@ class TwoBatchStrategy(Strategy):
             #     此时「吃收复利润」的机会已错过，应撤销第二批挂单，避免孤儿单一直挂着。
             #     注：必须放在「等拐头结算 low2」之前——第二批未成交时只有 30% 仓位，
             #     等拐头结算 low2（保护 70% 仓位）没有意义，收复才是决定性的命运转折。
+            rec_entry = trade.raw_entry if getattr(trade, "raw_entry", None) else trade.entry_price
             if (trade.second_added and not trade.second_reduced
                     and trade.second_filled_qty <= 0 and trade.entry2_order_id is not None
-                    and high >= trade.entry_price):
+                    and high >= rec_entry):
                 actions.append(Action(type="CANCEL_SECOND", price=trade.low1))
                 trade.low2_waiting = False
                 trade.low2_running = None
                 return actions
 
-            # 4. 已加第二批已成交未减：收复 entry → 减第二批（止损上移由 exec 处理）
-            if trade.second_added and not trade.second_reduced and high >= trade.entry_price:
+            # 4. 已加第二批已成交未减：收复原始 entry → 减第二批（止损上移由 exec 处理）
+            if trade.second_added and not trade.second_reduced and high >= rec_entry:
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
-                                      price=trade.entry_price))
+                                      price=rec_entry))
                 trade.second_reduced = True
                 # 关键：收复 = 走「收复减仓」命运，low2 追踪必须终止，
                 # 否则 low2_waiting 残留 → 后续拐头仍结算 low2 并发 SET_STOP，
@@ -168,17 +175,18 @@ class TwoBatchStrategy(Strategy):
                 return actions
             # 2b. 第二批已挂但「未成交」，且已收复 entry → 撤掉第二批挂单（做空镜像）。
             #     必须放在「等拐头结算 high2」之前（同做多，第二批未成交时等 high2 无意义）。
+            rec_entry = trade.raw_entry if getattr(trade, "raw_entry", None) else trade.entry_price
             if (trade.second_added and not trade.second_reduced
                     and trade.second_filled_qty <= 0 and trade.entry2_order_id is not None
-                    and low <= trade.entry_price):
+                    and low <= rec_entry):
                 actions.append(Action(type="CANCEL_SECOND", price=trade.low1))
                 trade.low2_waiting = False
                 trade.low2_running = None
                 return actions
-            # 4. 已加第二批已成交未减：收复 entry（close<entry）→ 减第二批
-            if trade.second_added and not trade.second_reduced and low <= trade.entry_price:
+            # 4. 已加第二批已成交未减：收复原始 entry（close<entry）→ 减第二批
+            if trade.second_added and not trade.second_reduced and low <= rec_entry:
                 actions.append(Action(type="REDUCE", qty_ratio=self.second_batch,
-                                      price=trade.entry_price))
+                                      price=rec_entry))
                 trade.second_reduced = True
                 # 做空镜像：收复后终止 high2 追踪，避免止损回退。
                 trade.low2_waiting = False

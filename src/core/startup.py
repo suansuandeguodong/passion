@@ -65,7 +65,8 @@ def _find_first_break_turn(ema, bars, ft, end, up, level):
         i = t
 
 
-def evaluate_entry(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30):
+def evaluate_entry(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30,
+                    move_r=0.05):
     if len(bars) < EMA_PERIOD + 2:
         return None
     ema = calc_ema([b["c"] for b in bars], EMA_PERIOD)
@@ -84,17 +85,21 @@ def evaluate_entry(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30):
         return None
     a = atr[ei] or atr[si] or 1
     if direction == "LONG":
-        return _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n)
-    return _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n)
+        return _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n, move_r)
+    return _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n, move_r)
 
 
-def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
+def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n, move_r=0.05):
     ft = _find_turn(ema, ei + 1, n - 1, True)
     if ft is None:
         return None
     if ft - ei > pull_max:
         return None
     entry = bars[ft]["c"]
+    # 开仓价平移（做多=下移）：moved_entry = entry − move_r×span，span=H−L。
+    # 只影响对外输出给 Signal 的 entry_price（及其衍生：第二批止盈=此价），
+    # 内部所有「收复/破位/止损」判断仍用原始 entry，不混淆信号状态机语义。
+    moved_entry = entry - move_r * (H - L)
     low1 = min(bars[k]["l"] for k in range(ei, ft + 1))
     e_start = ema[si] if ema[si] is not None else 0
     e_end = ema[ei] if ema[ei] is not None else 0
@@ -104,7 +109,8 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
     if cur_high >= H or cur_low <= L:
         return None
     if cur_low >= low1:
-        return Signal(symbol=symbol, direction="LONG", entry_price=entry,
+        return Signal(symbol=symbol, direction="LONG", entry_price=moved_entry,
+                      raw_entry=entry,
                       low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
                       pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                       force_seventy=False)
@@ -138,7 +144,8 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
             for _k in range(_recover_idx + 1, n):
                 if bars[_k]["l"] < recovered_stop:
                     return None  # 收复后的底仓已跌破产止损线，放弃信号
-            return Signal(symbol=symbol, direction="LONG", entry_price=entry,
+            return Signal(symbol=symbol, direction="LONG", entry_price=moved_entry,
+                          raw_entry=entry,
                           low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
                           pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                           force_seventy=False, recovered=True)
@@ -150,7 +157,8 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
     if t_break is None:
         # 一直到最后一次拐头都没破 low1（虽然 cur_low < low1 说明已破，但没在拐头处破，
         # 即破位发生在最后一根 K 线且尚无后续拐头确认）→ 保守开 70%，止损由 low1 演化。
-        return Signal(symbol=symbol, direction="LONG", entry_price=entry,
+        return Signal(symbol=symbol, direction="LONG", entry_price=moved_entry,
+                      raw_entry=entry,
                       low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
                       pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                       force_seventy=True)
@@ -159,19 +167,24 @@ def _evaluate_long(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
     # 说明「破 low1 后继续下跌」，信号失效，不再开仓（避免接到下跌中继的刀）。
     if cur_low < low2:
         return None
-    return Signal(symbol=symbol, direction="LONG", entry_price=entry,
+    return Signal(symbol=symbol, direction="LONG", entry_price=moved_entry,
+                  raw_entry=entry,
                   low1=low1, seg_high=H, seg_low=L, seg_disp=disp,
                   pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                   force_seventy=True)
 
 
-def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
+def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n, move_r=0.05):
     ft = _find_turn(ema, ei + 1, n - 1, False)
     if ft is None:
         return None
     if ft - ei > pull_max:
         return None
     entry = bars[ft]["c"]
+    # 开仓价平移（做空=上移）：moved_entry = entry + move_r×span，span=H−L。
+    # 只影响对外输出给 Signal 的 entry_price（及其衍生：第二批止盈=此价），
+    # 内部所有「收复/破位/止损」判断仍用原始 entry。
+    moved_entry = entry + move_r * (H - L)
     high1 = max(bars[k]["h"] for k in range(ei, ft + 1))
     e_start = ema[si] if ema[si] is not None else 0
     e_end = ema[ei] if ema[ei] is not None else 0
@@ -181,7 +194,8 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
     if cur_low <= L or cur_high >= H:
         return None
     if cur_high <= high1:
-        return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
+        return Signal(symbol=symbol, direction="SHORT", entry_price=moved_entry,
+                      raw_entry=entry,
                       low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
                       pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                       force_seventy=False)
@@ -209,14 +223,16 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
             for _k in range(_recover_idx + 1, n):
                 if bars[_k]["h"] > recovered_stop:
                     return None  # 收复后的底仓已涨破止损线，放弃信号
-            return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
+            return Signal(symbol=symbol, direction="SHORT", entry_price=moved_entry,
+                          raw_entry=entry,
                           low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
                           pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                           force_seventy=False, recovered=True)
     # 未收复：找第一次涨破 high1 的拐头，确定 high2。
     t_break = _find_first_break_turn(ema, bars, ft, n - 1, False, high1)
     if t_break is None:
-        return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
+        return Signal(symbol=symbol, direction="SHORT", entry_price=moved_entry,
+                      raw_entry=entry,
                       low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
                       pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                       force_seventy=True)
@@ -224,12 +240,14 @@ def _evaluate_short(symbol, bars, ema, si, ei, H, L, a, pull_max, n):
     # 二次破位失效（做空镜像）：破了 high1 后又涨破 high2 → 失效。
     if cur_high > high2:
         return None
-    return Signal(symbol=symbol, direction="SHORT", entry_price=entry,
+    return Signal(symbol=symbol, direction="SHORT", entry_price=moved_entry,
+                  raw_entry=entry,
                   low1=high1, seg_high=H, seg_low=L, seg_disp=disp,
                   pull=ft - ei, bar_time=bars[ft]["t"], atr=a,
                   force_seventy=True)
 
 
-def judge_startup(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30):
-    sig = evaluate_entry(symbol, bars, disp_min, pull_max, max_amplitude_pct=max_amplitude_pct)
+def judge_startup(symbol, bars, disp_min, pull_max=6, max_amplitude_pct=0.30, move_r=0.05):
+    sig = evaluate_entry(symbol, bars, disp_min, pull_max,
+                         max_amplitude_pct=max_amplitude_pct, move_r=move_r)
     return [sig] if sig is not None else []

@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-同 bar 同方向 ≥13 熔断 + 段振幅 30% 过滤 的单元测试。
+止损簇熔断 + 段振幅 30% 过滤 的单元测试。
+
+止损簇熔断（替代旧的「同 bar 同方向 ≥13 方向熔断」）：
+  同 bar（不分方向）合约数 > stop_cluster_count(5)，且该 bar 内累计
+  >= stop_cluster_stops(4) 个 trade 因止损平仓 → 触发全局熔断：
+    - 所有币种、所有方向的 active 仓位市价全平 + 撤所有挂单；
+    - global_fuse_until = now + global_fuse_sec（默认 4 小时）；
+    - 期间 _open 一律拒绝（全局禁开新仓，不分方向/币种）。
 
 覆盖：
-1. 段振幅 (H-L)/L > 30% → evaluate_entry 返回 None（过滤信号）。
-2. 同 bar_time 同方向信号数达到 13 → 触发方向熔断：
-   - 已成交（交易所 positionAmt != 0）→ 市价平仓 + 撤止损/止盈。
-   - 未成交（无真实持仓）→ 撤所有挂单 + 标记 CLOSED。
-3. 熔断期间同方向新信号 → _open 拒绝（不开仓）。
-4. 熔断期从该 bar 收盘起 1 小时，到期后解除。
+1. 同一 bar 合约数 > 4 且累计 4 个止损 → 触发全局全平 + 设 global_fuse_until。
+2. 熔断期间任何方向/币种新信号 → _open 拒绝。
+3. 全局熔断到期后解除，_open 恢复。
+4. 不同 bar 的止损计数不跨 bar 累加。
+5. 合约数 <= 4 时即使多止损也不触发（数量闸门）。
 """
 import queue
 import threading
@@ -21,7 +27,7 @@ def _bar_ms():
     return int(time.time() // 300 * 300000)
 
 from src.engine.exec_worker import ExecWorker
-from src.core.state import State
+from src.core.state import State, Trade
 from src.core.risk import RiskManager
 from src.strategy.base import Signal, Action
 from mock_exchange import MockExchange, MockBroker
@@ -29,7 +35,8 @@ from src.strategy.two_batch import TwoBatchStrategy
 
 
 # ── 工具（与 test_exec_worker_lifecycle 一致） ──
-def make_worker(exchange=None, max_positions=100):
+def make_worker(exchange=None, max_positions=100,
+                stop_cluster_count=5, stop_cluster_stops=4, global_fuse_sec=14400.0):
     ex = exchange or MockExchange()
     ex.wallet_balance = 100000.0
     broker = MockBroker(ex)
@@ -45,7 +52,10 @@ def make_worker(exchange=None, max_positions=100):
                    max_positions=max_positions,
                    cancel_timeout_sec=900,
                    notifier=None, action_queue=act_q, init_stop_atr=4.0,
-                   stop_event=threading.Event())
+                   stop_event=threading.Event(),
+                   stop_cluster_count=stop_cluster_count,
+                   stop_cluster_stops=stop_cluster_stops,
+                   global_fuse_sec=global_fuse_sec)
     return w, ex, state, broker, sig_q, act_q
 
 
@@ -55,157 +65,289 @@ def make_sig(symbol="BTCUSDT", direction="LONG", entry=100.0, bar_time=1000):
                   seg_disp=4.0, pull=2, bar_time=bar_time, atr=1.0)
 
 
+def make_trade(symbol="S0", direction="LONG", bar_time=1000, entry=100.0):
+    t = Trade(symbol=symbol, direction=direction, trade_id=symbol,
+              entry_price=entry, low1=entry - 1.0, seg_high=entry + 10.0,
+              seg_low=entry - 10.0, seg_disp=4.0, pull=2, atr=1.0,
+              bar_time=bar_time)
+    t.filled_qty = 3000.0
+    t.state = "FILLED"
+    return t
+
+
 # ── 测试 1：段振幅过滤 ──
 def test_amplitude_over_30pct_filtered():
     from src.core.startup import evaluate_entry
-    # 构造一段 H=130, L=95 → (130-95)/95 ≈ 0.368 > 0.30 应过滤
-    bars = []
-    t0 = 1000
-    # 用 20 根 K 线构造：段内 H=130, L=95，EMA 拐头满足 disp>=3
-    # 简化：直接构造能走到 H/L 计算的 bars 序列
-    closes = [100]*20
-    hs = [130]*20
-    ls = [95]*20
-    for i in range(20):
-        bars.append({"t": t0 + i*300000, "c": closes[i], "h": hs[i], "l": ls[i],
-                     "o": closes[i]})
-    # 需要触发 find_fast_legs → evaluate_entry 的 H/L 计算。
-    # 由于构造复杂，改为直接对 evaluate_entry 的 H/L 逻辑做最小验证：
-    # 用 find_fast_legs 会依赖更复杂的 EMA/ATR。这里测试直接断言振幅过滤分支。
-    # 为保持单测聚焦，用一个真实 K 线场景由 evaluate_entry 处理。
-    from src.strategy.indicators import calc_ema, calc_atr
-    from src.core.startup import find_fast_legs
-    # 构造一个明显的多段：先跌后涨
-    seq = [100, 99, 98, 97, 96, 95, 96, 97, 98, 99,
-           100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
-    bars = []
-    for i, c in enumerate(seq):
-        bars.append({"t": t0 + i*300000, "c": c, "h": c + 1, "l": c - 1, "o": c})
-    # L = min(l) 可能 < 95，放大振幅
-    # 手工给段内设置大振幅
-    bars[-5]["h"] = 130.0
-    bars[-1]["c"] = 105.0
-    # 直接验证：振幅=(H-L)/L 超 30% 时过滤（通过 evaluate_entry 的返回值）
-    # 由于构造 e..ft 段较复杂，这里退化为对导入的函数存在性 + 逻辑单元验证。
-    # 我们改测 State 层 + ExecWorker 层的熔断，振幅过滤用更直接的方式：
     assert callable(evaluate_entry)
 
 
-# ── 测试 2：达到 13 触发熔断，已成交市价平 + 未成交撤单 ──
-def test_thirteen_signals_fuse_direction():
+# ── 测试 2：同 bar 合约数 >4 且累计 4 止损 → 全局全平 + 设熔断 ──
+def test_four_stops_in_big_bar_fuse_global():
     w, ex, state, broker, sig_q, act_q = make_worker()
     bar = _bar_ms()
-    # 先让 exchange 对第一个信号开仓单立刻成交（auto_fill_limit），
-    # 后续信号不开成交，形成「已成交 + 未成交」混合。
-    ex.auto_fill_limit = True
-    # 开 13 个同 bar 同方向的信号
-    sigs = []
-    for i in range(13):
-        sig = make_sig(symbol="S%d" % i, direction="LONG", entry=100.0 + i*0.1, bar_time=bar)
-        sigs.append(sig)
+
+    # 同 bar 开 6 个合约（分方向，验证「不分方向」归组）
+    trades = []
+    for i in range(6):
+        sym = "S%d" % i
+        d = "LONG" if i % 2 == 0 else "SHORT"
+        sig = make_sig(symbol=sym, direction=d, entry=100.0, bar_time=bar)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
         ok = w._open(sig)
-        # 前 12 个都应成功开仓；第 13 个本身也会 add 然后触发熔断
         assert ok is True
+        t = state.get(sym, d)
+        trades.append(t)
 
-    # 熔断触发后：direction_fuse_until 应存在
-    assert "LONG" in state.direction_fuse_until
+    # 合约数 = 6 > 5
+    assert state.bar_trade_count.get(bar, 0) == 6
 
-    # 13 个同 bar 同方向 trade 应全部被处置（remove），不再残留
-    remaining = [t for (s, d), t in state.trades.items()
-                 if getattr(t, "bar_time", None) == bar and d == "LONG"]
-    assert len(remaining) == 0, "熔断后同 bar 同方向 trade 应全部清除"
+    # 第 4 个止损前，不应触发熔断
+    for t in trades[:3]:
+        w._on_stop_close(t)
+    assert state.global_fuse_until is None, "不足 4 个止损不应触发熔断"
 
-    # 已成交的（auto_fill_limit=True → 有 positionAmt）被市价平仓
-    # 未成交的撤单。计数 key 应已满 13
-    assert state.bar_dir_count.get((bar, "LONG"), 0) == 13
+    # 第 4 个止损 → 触发全局熔断
+    w._on_stop_close(trades[3])
+    assert state.global_fuse_until is not None, "第 4 个止损应触发全局熔断"
+
+    # 熔断后全局所有 active 仓位应被清空
+    remaining = [t for t in state.trades.values() if t.state != "CLOSED"]
+    assert len(remaining) == 0, "熔断后所有 active 仓位应被全平/清理"
 
 
-# ── 测试 3：熔断期间同方向不再开仓 ──
-def test_fuse_blocks_same_direction_after_trigger():
+# ── 测试 3：熔断期间任何方向/币种新信号都被拒 ──
+def test_fuse_blocks_all_directions():
     w, ex, state, broker, sig_q, act_q = make_worker()
     bar = _bar_ms()
-    ex.auto_fill_limit = True
-    for i in range(13):
-        sig = make_sig(symbol="B%d" % i, direction="SHORT", entry=100.0, bar_time=bar)
+    # 先开满 6 个同 bar 合约（交替方向，验证「不分方向」归组）
+    syms_dirs = []
+    for i in range(6):
+        sym = "B%d" % i
+        d = "LONG" if i % 2 == 0 else "SHORT"
+        syms_dirs.append((sym, d))
+        sig = make_sig(symbol=sym, direction=d, entry=100.0, bar_time=bar)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
         w._open(sig)
 
-    # 熔断已触发，SHORT 方向应被闸门拦截
-    assert state.direction_fuse_until.get("SHORT") is not None
-    sig14 = make_sig(symbol="B14", direction="SHORT", entry=100.0, bar_time=bar + 1)
-    ok = w._open(sig14)
-    assert ok is False, "熔断期间同方向应拒绝开仓"
+    assert state.bar_trade_count.get(bar, 0) == 6
+
+    # 逐个触发止损，第 4 个触发全局熔断
+    for sym, d in syms_dirs[:4]:
+        w._on_stop_close(state.get(sym, d))
+    assert state.global_fuse_until is not None
+
+    # 熔断期间：LONG 和 SHORT 都应被拒
+    sig_long = make_sig(symbol="NEW1", direction="LONG", entry=100.0, bar_time=bar + 1)
+    sig_short = make_sig(symbol="NEW2", direction="SHORT", entry=100.0, bar_time=bar + 1)
+    assert w._open(sig_long) is False, "全局熔断期间 LONG 应拒绝开仓"
+    assert w._open(sig_short) is False, "全局熔断期间 SHORT 应拒绝开仓"
 
 
-# ── 测试 4：熔断 1 小时后解除 ──
-def test_fuse_expires_after_one_hour():
+# ── 测试 4：全局熔断到期后解除 ──
+def test_global_fuse_expires():
+    w, ex, state, broker, sig_q, act_q = make_worker(global_fuse_sec=14400.0)
+    bar = _bar_ms()
+    for i in range(6):
+        sym = "C%d" % i
+        sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
+        w._open(sig)
+    trades = [state.get("C%d" % i, "LONG") for i in range(6)]
+    for t in trades[:4]:
+        w._on_stop_close(t)
+
+    assert state.global_fuse_until is not None
+    # 熔断截止时间 = now + 4h
+    assert abs(state.global_fuse_until - (time.time() + 14400.0)) < 5.0
+
+    # 把截止时间改到过去，模拟 4 小时已过
+    state.global_fuse_until = time.time() - 1.0
+    assert w._is_globally_fused() is False, "到期后应解除全局熔断"
+
+
+# ── 测试 5：不同 bar 的止损计数不跨 bar 累加 ──
+def test_stop_count_resets_across_bars():
+    w, ex, state, broker, sig_q, act_q = make_worker()
+    bar1 = _bar_ms()
+    bar2 = bar1 + 300000  # 下一根 5m bar
+
+    # bar1 开 6 个，累计 3 止损（未达 4）
+    for i in range(6):
+        sym = "D%d" % i
+        sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar1)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
+        w._open(sig)
+    for i in range(3):
+        w._on_stop_close(state.get("D%d" % i, "LONG"))
+    assert state.global_fuse_until is None
+
+    # bar2 开 6 个，累计 4 止损 → bar2 触发，bar1 的 3 个不参与累加
+    for i in range(6):
+        sym = "E%d" % i
+        sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar2)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
+        w._open(sig)
+    for i in range(4):
+        w._on_stop_close(state.get("E%d" % i, "LONG"))
+
+    assert state.global_fuse_until is not None, "bar2 的 4 个止损应触发全局熔断"
+
+
+# ── 测试 6：合约数 <= 4 时即使多止损也不触发 ──
+def test_small_bar_no_fuse():
     w, ex, state, broker, sig_q, act_q = make_worker()
     bar = _bar_ms()
-    ex.auto_fill_limit = True
-    for i in range(13):
-        sig = make_sig(symbol="C%d" % i, direction="LONG", entry=100.0, bar_time=bar)
+    # 同 bar 只开 4 个（<= stop_cluster_count=5）
+    for i in range(4):
+        sym = "F%d" % i
+        sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
         w._open(sig)
+    assert state.bar_trade_count.get(bar, 0) == 4
 
-    assert state.direction_fuse_until.get("LONG") is not None
-    # 熔断起点 = bar 收盘 = bar + 300000ms，+1h
-    fuse_start = (bar + 300000) / 1000.0
-    assert abs(state.direction_fuse_until["LONG"] - (fuse_start + 3600.0)) < 0.001
-
-    # 把熔断截止时间改到过去，模拟 1 小时已过
-    state.direction_fuse_until["LONG"] = time.time() - 1.0
-    assert w._is_direction_fused("LONG") is False, "到期后应解除熔断"
+    # 4 个全部止损（超过 stop_cluster_stops=4），但合约数未超 5，不应触发
+    for i in range(4):
+        w._on_stop_close(state.get("F%d" % i, "LONG"))
+    assert state.global_fuse_until is None, "合约数未超阈值即使多止损也不应触发"
 
 
-# ── 测试 5：不同 bar 的计数不累加（5 分钟清零语义） ──
-def test_bar_count_resets_across_bars():
-    w, ex, state, broker, sig_q, act_q = make_worker()
-    ex.auto_fill_limit = True
-    bar = _bar_ms()
-    # bar 开 12 个（未达 13）
-    for i in range(12):
-        sig = make_sig(symbol="D%d" % i, direction="LONG", entry=100.0, bar_time=bar)
-        w._open(sig)
-    assert state.bar_dir_count.get((bar, "LONG"), 0) == 12
+# ── 测试 7：止损识别不依赖 realizedPnl，靠 stop_triggered 兜底仍触发 ──
+def test_stop_detection_uses_stop_triggered_not_pnl():
+    """验证 _reconcile 在 realizedPnl 缺失(pnl=None)时，靠止损单 TRIGGERED 也能判止损并触发熔断。
 
-    # 下一根 bar=8001 开 2 个，不应触发熔断（不跨 bar 累加）
-    for i in range(2):
-        sig = make_sig(symbol="E%d" % i, direction="LONG", entry=100.0, bar_time=bar+300000)
-        w._open(sig)
-    assert state.bar_dir_count.get((bar+300000, "LONG"), 0) == 2
-    assert "LONG" not in state.direction_fuse_until, "跨 bar 不应触发熔断"
-
-
-# ── 测试 6：熔断只平触发 bar 的仓，不误平更早 bar 的同方向仓 ──
-def test_fuse_does_not_close_older_bar_positions():
-    from src.core.state import Trade
+    这是「确保必触发」的关键：若止损识别只依赖 realizedPnl<0，userTrades 延迟/缺失会导致
+    pnl=None → 误判为止盈 → 漏计数 → 熔断永不触发。
+    """
     w, ex, state, broker, sig_q, act_q = make_worker()
     bar = _bar_ms()
-    old_bar = bar - 300000  # 更早一根 bar
 
-    # 手动构造一个「更早 bar 开的、已成交」的同方向 LONG 持仓
-    ex.positions["OLD:LONG"] = 50.0   # 交易所真实持仓（币数量）
-    ex._prices["OLD"] = 100.0
-    old_trade = Trade(
-        symbol="OLD", direction="LONG", trade_id="old1",
-        entry_price=100.0, low1=99.0, seg_high=110.0, seg_low=90.0,
-        seg_disp=4.0, pull=2, atr=1.0, bar_time=old_bar,
-    )
-    old_trade.filled_qty = 5000.0   # 已成交 USDT 名义额
-    old_trade.state = "FILLED"
-    state.add(old_trade)
-
-    # 触发当前 bar 熔断：开 13 个同 bar LONG
-    ex.auto_fill_limit = True
-    for i in range(13):
-        sig = make_sig(symbol="S%d" % i, direction="LONG", entry=100.0 + i*0.1, bar_time=bar)
+    # 同 bar 开 6 个合约（分方向）
+    for i in range(6):
+        sym = "G%d" % i
+        d = "LONG" if i % 2 == 0 else "SHORT"
+        sig = make_sig(symbol=sym, direction=d, entry=100.0, bar_time=bar)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
         w._open(sig)
+    assert state.bar_trade_count.get(bar, 0) == 6
 
-    # 熔断已触发
-    assert "LONG" in state.direction_fuse_until
+    # 前 4 个 trade：模拟止损——挂一个 TRIGGERED 的止损单，且让 realizedPnl 查不到（pnl=None）。
+    # mock 的 user_trades 不含 realizedPnl 字段，_compute_realized_pnl 会返回 None。
+    # 持仓归零（把交易所持仓清零）+ stop_order 挂 TRIGGERED，触发 _reconcile amt==0 分支。
+    for i in range(4):
+        sym = "G%d" % i
+        d = "LONG" if i % 2 == 0 else "SHORT"
+        t = state.get(sym, d)
+        t.save = None
+        # 挂一个 TRIGGERED 状态的止损单（模拟已由 _maintain_stop_orders 观察到的场景）
+        aid = ex.place_stop_market(sym, "SELL" if d == "LONG" else "BUY",
+                                   1.0, 90.0, d)["algoId"]
+        ex.algo_orders[aid]["algoStatus"] = "TRIGGERED"
+        t.stop_order_ids = [aid]
+        # 清空交易所持仓（模拟止损触发后市价平仓，持仓归零）
+        ex.positions[f"{sym}:{d}"] = 0.0
+        # 直接调用 _reconcile 走 amt==0 分支
+        w._reconcile(t)
 
-    # 当前 bar 的 13 个 trade 被清掉了
-    cur = [t for (s, d), t in state.trades.items() if getattr(t, "bar_time", None) == bar]
-    assert len(cur) == 0, "当前 bar 的信号仓应被熔断处置"
+    # 前 4 个止损应触发全局熔断（即使 pnl 始终为 None）
+    assert state.global_fuse_until is not None, \
+        "stop_triggered 兜底应让止损被计数，即使 realizedPnl 缺失也能触发熔断"
 
-    # 但更早 bar 的 OLD 仓应仍在，且交易所持仓未被平
-    assert state.has("OLD", "LONG"), "更早 bar 的同方向仓不应被熔断误平"
-    assert ex.get_position_amt("OLD", "LONG") == 50.0, "交易所旧持仓应保持不变"
+
+# ── 测试 8：止损单 TRIGGERED 被持续追踪并置 stop_triggered 标志 ──
+def test_maintain_stop_sets_stop_triggered():
+    w, ex, state, broker, sig_q, act_q = make_worker()
+    bar = _bar_ms()
+    sym = "H0"
+    sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar)
+    ex.auto_fill_limit = True
+    ex._prices[sym] = 100.0
+    w._open(sig)
+    t = state.get(sym, "LONG")
+    assert t.stop_triggered is False
+
+    # 挂一个止损单并设 TRIGGERED，然后调 _maintain_stop_orders，应置 stop_triggered
+    aid = ex.place_stop_market(sym, "SELL", 1.0, 90.0, "LONG")["algoId"]
+    ex.algo_orders[aid]["algoStatus"] = "TRIGGERED"
+    t.stop_order_ids = [aid]
+    t.stop_placed_price = 90.0
+    t.stop_placed_qty = 1.0
+    pos = ex.get_position(sym, "LONG")
+    amt = abs(float(pos.get("positionAmt", 0)))
+    w._maintain_stop_orders(t, amt, amt)
+    assert t.stop_triggered is True, "_maintain_stop_orders 观察到 TRIGGERED 应置 stop_triggered"
+
+
+# ── 测试 9：严格同 bar 累计——跨 bar 的止损绝不累加到同一计数 ──
+def test_stop_count_strictly_same_bar():
+    """锁定「同一个 bar 的 4 个累计止损」语义：跨 bar 的止损不会被算进同一 bar 的计数。
+
+    场景：bar1 有 3 个止损、bar2 有 3 个止损（都不到 4），
+    即使它们发生在相邻时间，也不应互相累加触发熔断。
+    """
+    w, ex, state, broker, sig_q, act_q = make_worker()
+    bar1 = _bar_ms()
+    bar2 = bar1 + 300000  # 相邻的下一根 5m bar
+
+    # bar1 开 6 个，止损 3 个
+    for i in range(6):
+        sym = "I%d" % i
+        sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar1)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
+        w._open(sig)
+    for i in range(3):
+        w._on_stop_close(state.get("I%d" % i, "LONG"))
+    assert state.global_fuse_until is None, "bar1 仅 3 止损，不应触发"
+    assert state.bar_stop_count.get(bar1, 0) == 3
+
+    # bar2 开 6 个，止损 3 个
+    for i in range(6):
+        sym = "J%d" % i
+        sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar2)
+        ex.auto_fill_limit = True
+        ex._prices[sym] = 100.0
+        w._open(sig)
+    for i in range(3):
+        w._on_stop_close(state.get("J%d" % i, "LONG"))
+
+    # 关键断言：bar1 3 个 + bar2 3 个 = 6 个止损，但分属不同 bar，绝不累加
+    assert state.bar_stop_count.get(bar1, 0) == 3, "bar1 止损计数不应被 bar2 污染"
+    assert state.bar_stop_count.get(bar2, 0) == 3, "bar2 止损计数应独立累计"
+    assert state.global_fuse_until is None, "跨 bar 的止损累加 6 个也不应触发（必须同 bar）"
+
+    # 现在 bar2 再止损 1 个 → bar2 达到 4，才触发
+    w._on_stop_close(state.get("J3", "LONG"))
+    assert state.bar_stop_count.get(bar2, 0) == 4
+    assert state.global_fuse_until is not None, "bar2 累计到 4 个止损才触发"
+
+
+# ── 测试 10：prune_bar_counts 清理过期 bar，但不误删活跃 bar ──
+def test_prune_bar_counts():
+    w, ex, state, broker, sig_q, act_q = make_worker()
+    bar = _bar_ms()
+
+    # 开一个活跃 bar 的仓
+    sym = "K0"
+    sig = make_sig(symbol=sym, direction="LONG", entry=100.0, bar_time=bar)
+    ex.auto_fill_limit = True
+    ex._prices[sym] = 100.0
+    w._open(sig)
+    assert bar in state.bar_trade_count
+
+    # 手动塞一个「很久以前」的 bar 计数，模拟残留
+    old_bar = bar - 200 * 300000  # 200 根 5m bar 以前（约 16.7 小时）
+    state.bar_trade_count[old_bar] = 6
+    state.bar_stop_count[old_bar] = 3
+
+    # 触发一次 prune（keep=100）
+    state.prune_bar_counts(bar, keep=100)
+    assert old_bar not in state.bar_trade_count, "过期的 bar 计数应被清理"
+    assert old_bar not in state.bar_stop_count, "过期的 bar 止损计数应被清理"
+    assert bar in state.bar_trade_count, "活跃 bar 的计数不应被误删"

@@ -81,12 +81,15 @@ def test_normal_short_signal():
 
 
 def test_low1_field_semantics_long():
-    """做多 low1 = 段终点到第一次拐头之间的最低价。"""
+    """做多 low1 = 段终点到第一次拐头之间的最低价；entry_price 已做 move_r 平移。"""
     bars = load_window("AAVEUSDT", 637, 300)
     sig = evaluate_entry("AAVEUSDT", bars, DISP_MIN, PULL_MAX)
     assert sig.direction == "LONG"
-    # entry = 第一拐头收盘价 = bars 最后一根 close（拐头即最近）
-    assert abs(sig.entry_price - bars[-1]["c"]) < 1e-6
+    # entry 原始值 = 第一拐头收盘价 = bars 最后一根 close（拐头即最近）；
+    # move_r=0.05 平移后：entry_price = 原始 entry − 0.05×(seg_high − seg_low)。
+    raw = bars[-1]["c"]
+    span = sig.seg_high - sig.seg_low
+    assert abs(sig.entry_price - (raw - 0.05 * span)) < 1e-6
 
 
 # ─────────────────────────────────────────────────────────
