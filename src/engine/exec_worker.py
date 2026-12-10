@@ -609,20 +609,24 @@ class ExecWorker(threading.Thread):
 
         # 5. 对账：用「币数量」而非「USDT 名义额」。
         #    USDT 名义额 amt（=市值 notional）随 markPrice 波动，跟 remain_sum（目标名义额）
-        #    本就差「浮盈亏」，两者比较必然每 15 秒刷一次「对账差异」，纯噪音（ARIA 实锤：
-        #    remain 恒 7265.30，amt 从 7260 一路跌到 7176，浮亏导致假差异）。
-        #    改成币数量域：程序侧剩余币数 = first_remain/entry + second_remain/low1（不随行情变），
-        #    交易所权威币数 = pos_amt。二者只会在「成交漏记/多记」时偏离，价格波动不再误报。
+        #    本就差「浮盈亏」，两者比较必然每 15 秒刷一次「对账差异」，纯噪音（ARIA 实锤）。
+        #    remain_qty 必须在「币数域」直接累加，不能用「名义额 ÷ 统一分母」反解——
+        #    三笔子批各自开仓价(leg.price)不同，用统一 low1 反解会系统性错算（UMA/FET/XPL 对账差异实锤）。
         remain_qty = 0.0
-        if direction == "LONG":
-            e1 = trade.entry_price or 1.0
-            e2 = trade.low1 or trade.entry_price or 1.0
-            remain_qty = first_remain / e1 + second_remain / e2
-        else:
-            e1 = trade.entry_price or 1.0
-            e2 = trade.low1 or trade.entry_price or 1.0
-            remain_qty = first_remain / e1 + second_remain / e2
-        # 容差：交易所 pos_amt 因 stepSize 对齐、以及程序侧用 entry/low1 换算（非实际 avgPrice），
+        e1 = trade.entry_price or 1.0
+        remain_qty += first_remain / e1  # 第一批：名义额 / entry_price 换回币数
+        for leg in trade.second_legs:
+            # 已成交部分贡献剩余币数：leg.filled_coins 减去止盈已平仓币数
+            tp_exec = 0.0
+            if leg.tp_order_id is not None:
+                _r = self.broker.query_order(symbol, leg.tp_order_id)
+                if _r and "__order_gone__" not in _r:
+                    tp_exec = float(_r.get("executedQty", 0) or 0)
+            if leg.filled_coins > 0:
+                remain_qty += max(0.0, leg.filled_coins - tp_exec)
+            elif leg.filled_qty > 0:
+                remain_qty += max(0.0, (leg.filled_qty - tp_exec * leg.price) / (leg.price or 1.0))
+        # 容差：交易所 pos_amt 因 stepSize 对齐、以及程序侧用 entry/leg.price 换算（非实际 avgPrice），
         # 会有恒定的几币~几十币偏差。用相对比例 1% + 一个绝对下限，避免误报正常对齐误差。
         tol = max(1.0, pos_amt * 0.01)
         if pos_amt > 0 and abs(remain_qty - pos_amt) > tol:
@@ -1029,14 +1033,28 @@ class ExecWorker(threading.Thread):
                              params={"second_filled_qty": trade.second_filled_qty})
         elif act.type == "REDUCE":
             # 收复（价格回到 raw_entry）：三笔第二批的止盈（止盈价 ≤ entry）已各自成交离场，
-            # 未成交的三笔开仓单由 CANCEL_SECOND 撤掉。这里只负责把第一批底仓止损上移。
+            # 未成交的三笔开仓单必须在此一并撤掉。这里负责两件事：
+            #   1) 撤掉「尚未成交」的第二批子批次开仓单（已成交的靠各自止盈单离场）；
+            #   2) 把第一批底仓止损上移。
+            # 【APE 实锤】若漏撤未成交子批单：部分子批成交（second_filled_qty>0）走 REDUCE 而非
+            #   CANCEL_SECOND，未成交的 C 笔开仓单 @ raw_entry−0.3×span 会与收复后止损价
+            #   （reduce_stop_r=0.3 → raw_entry−0.3×span）完全重合，造成「市价止损与子批开仓单
+            #   同价」的孤儿单悬空。故 REDUCE 也必须撤未成交子批单，与 CANCEL_SECOND 语义对齐。
             # 注意：on_bar_position 产生 REDUCE action 时已经用 second_reduced 去重
             # （只在 not second_reduced 时触发一次），所以这里收到的 REDUCE 必然是第一次，
             # 不能再被 `if not second_reduced` 短路——否则止损上移永远不执行。
-            # （原代码在此处加 `if not trade.second_reduced` 是致命 bug：on_bar 已置位 → 短路），
-            #   导致收复后第一批底仓止损停留 entry−4ATR，DOGE 实锤复现。）
             second_reduced_before = trade.second_reduced
             trade.second_reduced = True
+            # 撤掉未成交的第二批子批次开仓单（已成交的靠止盈单离场，不撤）
+            for leg in trade.second_legs:
+                if leg.entry_order_id is not None and leg.filled_qty <= 0:
+                    self.broker.cancel_order(symbol, leg.entry_order_id)
+                    TradeLog.log("CANCEL", symbol, trade.trade_id, direction,
+                                 reason="second_recovered_unfilled")
+                    leg.entry_order_id = None
+                    leg.reduced = True
+            if trade.entry2_order_id is not None:
+                trade.entry2_order_id = None
             # 收复减仓后止损：R 基线 entry ∓ reduce_stop_r*span（R=-0.3），不再是 low1∓0.5ATR。
             # 止损基数用「原始 entry」，保持绝对价位不随 move_r 平移。
             # 【H3】虽三笔独立，但「已收复」仍是全局一次性事件；second_reduced 作为
@@ -1059,12 +1077,12 @@ class ExecWorker(threading.Thread):
             TradeLog.log("SET_STOP", symbol, trade.trade_id, direction,
                          stop=trade.current_stop, reason="recover")
             LifecycleLog.log(symbol, direction, trade.trade_id, "REDUCED", "enter",
-                             preconditions="已收复 entry（第二批止盈单 @ entry 自动成交），第一批底仓止损上移到 low1∓0.5ATR",
+                             preconditions="已收复原始 entry，撤未成交子批单 + 第一批底仓止损上移",
                              params={"low1": trade.low1, "atr": trade.atr,
                                      "new_stop": trade.current_stop,
                                      "old_stop": trade.stop_placed_price,
                                      "second_reduced_before": second_reduced_before},
-                             note="second_reduced 置位，仅第一批 30% 继续持有；止损已上移 low1∓0.5ATR")
+                             note="REDUCE 同时撤未成交子批单 + 上移第一批止损，避免未成交单与止损价重合（APE 实锤）")
         elif act.type == "SET_STOP":
             # 第二个拐头 → 止损上移 low2
             old_stop = trade.current_stop
